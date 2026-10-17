@@ -256,7 +256,7 @@ func _test_validation_fail() -> void:
 	# Oversized
 	var b4 := Block.new()
 	b4.block_name = "oversized"
-	b4.collision_size = Vector3(600, 1, 1)
+	b4.collision_size = Vector3(3000, 1, 1)  # over MAX_DIMENSION (2048)
 	var e4 := BlockValidator.validate(b4)
 	_assert(not e4.is_empty(), "oversized dimension fails")
 

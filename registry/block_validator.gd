@@ -6,11 +6,15 @@ class_name BlockValidator
 ## This is the quality gate — LLM-generated blocks must pass validation
 ## or be rejected with actionable error messages.
 
-const MAX_DIMENSION := 500.0
+## Sanity limits, not design limits. Raised from 500 for GC-259 (FrogMog's
+## Muckmoor Isle, a ~2 km island): its ground is one 2,000 m slab and its POIs
+## sit up to ~720 m out, and a block that fails these is silently not
+## registered — the whole island loaded with blocks=0.
+const MAX_DIMENSION := 2048.0
 const MIN_DIMENSION := 0.01
 const MAX_COLLISION_VISUAL_RATIO := 3.0
 const MAX_VISUAL_COLLISION_RATIO := 5.0
-const MAX_POSITION_XZ := 500.0
+const MAX_POSITION_XZ := 2048.0
 const MIN_POSITION_Y := -50.0
 const MAX_POSITION_Y := 400.0
 const MIN_CLIMBABLE_HEIGHT := 1.0
