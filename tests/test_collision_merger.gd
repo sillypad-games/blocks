@@ -64,7 +64,7 @@ func _section(name: String) -> void:
 # helpers
 # ---------------------------------------------------------------------------
 
-func _box(bname: String, size: Vector3, pos: Vector3, layer: int = CollisionLayers.WORLD,
+func _box(bname: String, size: Vector3, pos: Vector3, layer: int = BlockLayers.DEFAULT_WORLD,
 		interaction: int = BlockCategories.INTERACT_SOLID, tags: Array = []) -> Block:
 	var b := Block.new()
 	b.block_name = bname
@@ -181,9 +181,9 @@ func _test_grouping_by_layer_mask() -> void:
 	_section("grouping: different layer -> different merged body")
 	var blocks: Array = []
 	for i in 4:
-		blocks.append(_box("a%d" % i, Vector3(1, 1, 1), Vector3(i * 2, 0.5, 0), CollisionLayers.WORLD))
+		blocks.append(_box("a%d" % i, Vector3(1, 1, 1), Vector3(i * 2, 0.5, 0), BlockLayers.DEFAULT_WORLD))
 	for i in 4:
-		blocks.append(_box("b%d" % i, Vector3(1, 1, 1), Vector3(i * 2, 0.5, 4), CollisionLayers.TRIGGER))
+		blocks.append(_box("b%d" % i, Vector3(1, 1, 1), Vector3(i * 2, 0.5, 4), BlockLayers.DEFAULT_TRIGGER))
 	var root := _build(blocks)
 	await get_tree().physics_frame
 	var res = BlockCollisionMerger.merge(root, blocks)
@@ -207,7 +207,7 @@ func _test_stairs_group_split() -> void:
 	for i in 3:
 		blocks.append(_box("f%d" % i, Vector3(1, 0.2, 1), Vector3(i, 0.1, 0)))
 	for i in 3:
-		blocks.append(_box("s%d" % i, Vector3(1, 0.2, 1), Vector3(i, 0.1, 3), CollisionLayers.WORLD, BlockCategories.INTERACT_SOLID, ["stairs"]))
+		blocks.append(_box("s%d" % i, Vector3(1, 0.2, 1), Vector3(i, 0.1, 3), BlockLayers.DEFAULT_WORLD, BlockCategories.INTERACT_SOLID, ["stairs"]))
 	var root := _build(blocks)
 	await get_tree().physics_frame
 	var res = BlockCollisionMerger.merge(root, blocks)
@@ -227,10 +227,9 @@ func _test_neuron_and_trigger_skipped() -> void:
 	var blocks: Array = []
 	for i in 4:
 		blocks.append(_box("w%d" % i, Vector3(1, 1, 1), Vector3(i * 2, 0.5, 0)))
-	var trig := _box("trig", Vector3(2, 2, 2), Vector3(0, 1, 6), CollisionLayers.TRIGGER, BlockCategories.INTERACT_TRIGGER)
+	var trig := _box("trig", Vector3(2, 2, 2), Vector3(0, 1, 6), BlockLayers.DEFAULT_TRIGGER, BlockCategories.INTERACT_TRIGGER)
 	blocks.append(trig)
-	var neuron_b := _box("neuron", Vector3(1, 1, 1), Vector3(10, 0.5, 0))
-	neuron_b.neuron = BlockNeuron.new()
+	var neuron_b := _box("neuron", Vector3(1, 1, 1), Vector3(10, 0.5, 0), BlockLayers.DEFAULT_WORLD, BlockCategories.INTERACT_SOLID, ["no_collision_merge"])
 	blocks.append(neuron_b)
 	var root := _build(blocks)
 	await get_tree().physics_frame

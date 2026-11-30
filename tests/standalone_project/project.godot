@@ -1,0 +1,11 @@
+; Standalone Godot 4 project proving addons/blocks has ZERO external game dependencies.
+; Run headlessly:
+;   godot --headless --path addons/blocks/tests/standalone_project --import --quit
+;   godot --headless --path addons/blocks/tests/standalone_project --script res://run_standalone.gd
+
+config_version=5
+
+[application]
+
+config/name="Blocks Standalone Verification"
+config/features=PackedStringArray("4.6", "Forward Plus")

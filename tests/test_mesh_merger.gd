@@ -25,6 +25,8 @@ func _ready() -> void:
 	print("  MESH MERGER TEST SUITE")
 	print("=" .repeat(60))
 
+	if BlockMaterials.shader_path.is_empty():
+		BlockMaterials.shader_path = "res://assets/shaders/block_world.gdshader"
 	_registry = BlockRegistry.new()
 	add_child(_registry)
 
@@ -262,8 +264,8 @@ func _test_neuron_skip() -> void:
 		var b := _make_box("block_%d" % i, Vector3(2, 2, 2),
 			Vector3(i * 3, 0, 0), "wood")
 		if i == 2:
-			# Attach a stub neuron (any non-null value triggers skip)
-			b.neuron = RefCounted.new()
+			# Tag as no_merge (replaces legacy neuron skip)
+			b.tags.append("no_merge")
 		blocks.append(b)
 
 	var asm := _build_assembly(blocks)
@@ -282,7 +284,7 @@ func _test_neuron_skip() -> void:
 		var b := _make_box("block_%d" % i, Vector3(2, 2, 2),
 			Vector3(i * 3, 0, 0), "wood")
 		if i == 3:
-			b.neuron = RefCounted.new()
+			b.tags.append("no_merge")
 		blocks.append(b)
 
 	asm = _build_assembly(blocks)
@@ -651,7 +653,7 @@ func _test_mixed_assembly() -> void:
 
 	# 1 lantern with neuron — should be excluded
 	var lantern := _make_sphere("lantern", 0.2, Vector3(0, 2.8, 0), "glow_yellow")
-	lantern.neuron = RefCounted.new()
+	lantern.tags.append("no_merge")
 	blocks.append(lantern)
 
 	var asm := _build_assembly(blocks)
@@ -708,7 +710,7 @@ func _test_edge_cases() -> void:
 	for i in range(6):
 		var b := _make_box("neuron_%d" % i, Vector3(2, 2, 2),
 			Vector3(i * 3, 0, 0), "wood")
-		b.neuron = RefCounted.new()
+		b.tags.append("no_merge")
 		neuron_blocks.append(b)
 
 	asm_root = Node3D.new()

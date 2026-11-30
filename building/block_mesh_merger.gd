@@ -182,11 +182,11 @@ static func _bucket_by_chunk(blocks: Array, chunk_size: float) -> Dictionary:
 static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, extent: float) -> int:
 	var is_chunk := not chunk_id.is_empty()
 
-	# Identify blocks with neurons (skip merging — they need per-block visual updates)
-	var neuron_ids: Dictionary = {}
+	# Identify blocks tagged "no_merge" (moving platforms, dynamic springs, etc.)
+	var skip_ids: Dictionary = {}
 	for block in blocks:
-		if block.neuron != null:
-			neuron_ids[block.block_id] = true
+		if block.tags.has("no_merge"):
+			skip_ids[block.block_id] = true
 
 	# Collect mergeable meshes grouped by material
 	# Key: material instance ID + shadow mode
@@ -196,7 +196,7 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 	for block in blocks:
 		if block.node == null or not is_instance_valid(block.node):
 			continue
-		if neuron_ids.has(block.block_id):
+		if skip_ids.has(block.block_id):
 			continue
 		if block.mesh_type != 0:
 			continue  # skip scene visuals — only merge primitives

@@ -1,6 +1,0 @@
-[gd_scene load_steps=2 format=3 uid="uid://test_cellular_scene"]
-
-[ext_resource type="Script" path="res://addons/blocks/tests/test_cellular.gd" id="1"]
-
-[node name="TestCellular" type="Node3D"]
-script = ExtResource("1")
