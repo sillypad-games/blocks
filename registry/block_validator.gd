@@ -30,8 +30,6 @@ static func validate(block: Block) -> Array[String]:
 	if block.position != Vector3.ZERO:
 		_validate_position(block, errors)
 	_validate_links(block, errors)
-	_validate_connections(block, errors)
-	_validate_lod(block, errors)
 	if block.mesh_type == 2:
 		_validate_glb(block, errors)
 
@@ -113,18 +111,20 @@ static func _validate_layers(block: Block, errors: Array[String]) -> void:
 		errors.append("collision_layer %d out of range [1,32]" % block.collision_layer)
 		return
 
-	# Strict rules — certain interactions MUST use specific layers
+	# Strict rules — certain interactions MUST use their registered layers
+	var trigger_layer: int = BlockLayers.resolve("TRIGGER", BlockLayers.DEFAULT_TRIGGER)
 	if block.interaction == BlockCategories.INTERACT_TRIGGER \
-			and block.collision_layer != CollisionLayers.TRIGGER:
+			and block.collision_layer != trigger_layer:
 		errors.append(
 			"TRIGGER interaction must use TRIGGER layer (%d), got %d"
-			% [CollisionLayers.TRIGGER, block.collision_layer])
+			% [trigger_layer, block.collision_layer])
 
+	var water_layer: int = BlockLayers.resolve("WATER", BlockLayers.DEFAULT_WATER)
 	if block.interaction == BlockCategories.INTERACT_WATER \
-			and block.collision_layer != CollisionLayers.WATER:
+			and block.collision_layer != water_layer:
 		errors.append(
 			"WATER interaction must use WATER layer (%d), got %d"
-			% [CollisionLayers.WATER, block.collision_layer])
+			% [water_layer, block.collision_layer])
 
 	# Validate mask layers are all in range
 	for ml in block.collision_mask_layers:
@@ -206,18 +206,6 @@ static func _validate_links(block: Block, errors: Array[String]) -> void:
 				errors.append("block cannot be its own child")
 
 
-static func _validate_connections(block: Block, errors: Array[String]) -> void:
-	var seen := {}
-	for conn_id in block.connections:
-		if conn_id.is_empty():
-			errors.append("connections contains empty block_id")
-		elif not block.block_id.is_empty() and conn_id == block.block_id:
-			errors.append("block cannot connect to itself")
-		if seen.has(conn_id):
-			errors.append("duplicate connection to '%s'" % conn_id)
-		seen[conn_id] = true
-
-
 static func _validate_glb(block: Block, errors: Array[String]) -> void:
 	if block.scene_path.is_empty():
 		errors.append("GLB element (mesh_type=glb) has empty visual.mesh path")
@@ -230,154 +218,3 @@ static func _validate_glb(block: Block, errors: Array[String]) -> void:
 		errors.append("visual.mesh path '%s' does not exist" % block.scene_path)
 	if block.state.has("_blend_group"):
 		errors.append("GLB elements cannot participate in SDF blending (has _blend_group='%s')" % block.state["_blend_group"])
-
-
-static func _validate_lod(block: Block, errors: Array[String]) -> void:
-	if block.lod_level < 0:
-		errors.append("lod_level cannot be negative: %d" % block.lod_level)
-	if block.lod_level > 10:
-		errors.append("lod_level %d exceeds maximum depth of 10" % block.lod_level)
-	if not block.parent_lod_id.is_empty() and not block.block_id.is_empty():
-		if block.parent_lod_id == block.block_id:
-			errors.append("block cannot be its own LOD parent")
-	if block.min_size.x < MIN_DIMENSION or block.min_size.y < MIN_DIMENSION \
-			or block.min_size.z < MIN_DIMENSION:
-		errors.append("min_size has component below MIN_DIMENSION (%.3f)" % MIN_DIMENSION)
-	if not block.dna.is_empty():
-		var axis_pref = block.dna.get("axis_preference", -1)
-		if axis_pref is int and (axis_pref < -1 or axis_pref > 2):
-			errors.append("dna.axis_preference %d out of range [-1, 2]" % axis_pref)
-		var child_count = block.dna.get("child_count", 2)
-		if child_count is int and child_count not in [2, 4, 8]:
-			errors.append("dna.child_count %d must be 2, 4, or 8" % child_count)
-
-
-# =========================================================================
-# Pattern pre-flight validation
-# =========================================================================
-
-const _VALID_PATTERN_TYPES := ["ring", "grid", "line", "scatter", "along_path"]
-
-
-## Validate a pattern definition before expansion.
-## Returns empty array if valid, array of error strings if invalid.
-static func validate_pattern(pattern: Dictionary, element_ref: String) -> Array[String]:
-	var errors: Array[String] = []
-
-	# --- type check ---
-	var ptype: String = pattern.get("type", "")
-	if ptype.is_empty():
-		errors.append("pattern missing 'type' field")
-		return errors  # nothing else to validate without a type
-
-	if ptype not in _VALID_PATTERN_TYPES:
-		errors.append("unknown pattern type '%s' (valid: %s)" % [ptype, ", ".join(_VALID_PATTERN_TYPES)])
-		return errors
-
-	# --- instance count estimation + budget check ---
-	var estimated_count := _estimate_pattern_count(pattern, ptype)
-	if estimated_count <= 0:
-		errors.append("pattern '%s' produces 0 instances" % ptype)
-	elif estimated_count > BlockPatternExpander.MAX_PATTERN_INSTANCES:
-		errors.append(
-			"pattern '%s' would produce ~%d instances (max %d)"
-			% [ptype, estimated_count, BlockPatternExpander.MAX_PATTERN_INSTANCES])
-
-	# --- type-specific validation ---
-	match ptype:
-		"ring":
-			_validate_pattern_ring(pattern, errors)
-		"grid":
-			_validate_pattern_grid(pattern, errors)
-		"line":
-			_validate_pattern_line(pattern, errors)
-		"scatter":
-			_validate_pattern_scatter(pattern, errors)
-		"along_path":
-			_validate_pattern_along_path(pattern, errors)
-
-	return errors
-
-
-static func _estimate_pattern_count(pattern: Dictionary, ptype: String) -> int:
-	match ptype:
-		"ring", "line", "scatter":
-			return int(pattern.get("count", 0))
-		"grid":
-			var cols: int = int(pattern.get("columns", 0))
-			var rows: int = int(pattern.get("rows", 0))
-			return cols * rows
-		"along_path":
-			var points_arr: Array = pattern.get("points", [])
-			var spacing: float = float(pattern.get("spacing", 1.0))
-			if points_arr.size() < 2 or spacing <= 0.0:
-				return 0
-			# Walk segments and sum total path length
-			var total_length := 0.0
-			for i in range(1, points_arr.size()):
-				var prev = points_arr[i - 1]
-				var curr = points_arr[i]
-				if prev is Array and prev.size() >= 3 and curr is Array and curr.size() >= 3:
-					var dx := float(curr[0]) - float(prev[0])
-					var dy := float(curr[1]) - float(prev[1])
-					var dz := float(curr[2]) - float(prev[2])
-					total_length += sqrt(dx * dx + dy * dy + dz * dz)
-			# +1 for the start point
-			return int(total_length / spacing) + 1
-	return 0
-
-
-static func _validate_pattern_ring(pattern: Dictionary, errors: Array[String]) -> void:
-	var count: int = int(pattern.get("count", 0))
-	if count <= 0:
-		errors.append("ring pattern requires 'count' > 0")
-	var radius: float = float(pattern.get("radius", 0.0))
-	if radius <= 0.0:
-		errors.append("ring pattern requires 'radius' > 0")
-
-
-static func _validate_pattern_grid(pattern: Dictionary, errors: Array[String]) -> void:
-	var columns: int = int(pattern.get("columns", 0))
-	if columns <= 0:
-		errors.append("grid pattern requires 'columns' > 0")
-	var rows: int = int(pattern.get("rows", 0))
-	if rows <= 0:
-		errors.append("grid pattern requires 'rows' > 0")
-
-
-static func _validate_pattern_line(pattern: Dictionary, errors: Array[String]) -> void:
-	var count: int = int(pattern.get("count", 0))
-	if count <= 0:
-		errors.append("line pattern requires 'count' > 0")
-	var spacing: float = float(pattern.get("spacing", 0.0))
-	if spacing <= 0.0:
-		errors.append("line pattern requires 'spacing' > 0")
-	var direction = pattern.get("direction", null)
-	if direction == null or not direction is Array or direction.size() < 3:
-		errors.append("line pattern requires 'direction' array with >= 3 components")
-
-
-static func _validate_pattern_scatter(pattern: Dictionary, errors: Array[String]) -> void:
-	var count: int = int(pattern.get("count", 0))
-	if count <= 0:
-		errors.append("scatter pattern requires 'count' > 0")
-	var bounds = pattern.get("bounds", null)
-	if bounds == null or not bounds is Array or bounds.size() < 1:
-		errors.append("scatter pattern requires 'bounds' array with >= 1 value")
-	elif bounds is Array:
-		var all_positive := true
-		for val in bounds:
-			if float(val) <= 0.0:
-				all_positive = false
-				break
-		if not all_positive:
-			errors.append("scatter pattern 'bounds' values must all be > 0")
-
-
-static func _validate_pattern_along_path(pattern: Dictionary, errors: Array[String]) -> void:
-	var points = pattern.get("points", null)
-	if points == null or not points is Array or points.size() < 2:
-		errors.append("along_path pattern requires 'points' array with >= 2 entries")
-	var spacing: float = float(pattern.get("spacing", 0.0))
-	if spacing <= 0.0:
-		errors.append("along_path pattern requires 'spacing' > 0")

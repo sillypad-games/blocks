@@ -1,76 +1,33 @@
-# addons/blocks/
+# Blocks v2 (`addons/blocks`)
 
-A standalone Block primitive library for Godot 4, vendored into FrogMog as a git
-submodule (`sillypad-games/blocks`). `README.md` covers what the library is and how
-to use it. This file holds what consuming it will not tell you.
+Standalone, zero-dependency Godot 4.6+ declarative world-building library.
 
-**This is a separate repository.** A change here is a commit in the blocks repo
-plus a submodule pointer bump in the consumer. The repo ships with zero
-dependencies on FrogMog and must stay that way — nothing in `addons/blocks/` may
-reference a FrogMog autoload, map, or asset path.
+## Hard Invariants (Never Violate)
 
-## The two mergers are the performance contract
+1. **Zero game dependencies.** `addons/blocks` MUST NOT reference any game-specific autoloads, `CollisionLayers`, `GameState`, or game paths. Games inject collision layer names via `BlockLayers.register()`, materials via `BlockMaterials.register_materials()`, and behaviors via `BlockBehaviorRegistry.register_many()`.
+2. **Standalone CI gate.** Every change MUST pass `addons/blocks/tests/run_standalone_ci.sh`, which runs all unit suites inside an isolated empty Godot project containing zero game files.
+3. **Rendering & merging invariants:**
+   - Per-block tint rides in `ARRAY_CUSTOM_R_FLOAT` (`CUSTOM0`), keeping shared `ShaderMaterial`s intact across merged meshes.
+   - Placement-invariant per-block visual seed rides in `ARRAY_COLOR`.
+   - `BlockBuilder` uses `add_to_group(..., true)` for groups that must survive `PackedScene` serialization (e.g. `"stair_walkable"`).
+   - Box primitives use explicit `subdivide_width/height/depth = 0`; round shapes use explicit `24x12` tessellation.
+   - `BlockMeshMerger` skips blocks tagged `"no_merge"`; `BlockCollisionMerger` skips blocks tagged `"no_collision_merge"` and protects `cc_behavior_host` subtrees from empty-root pruning.
 
-`BlockMeshMerger` and `BlockCollisionMerger` are physics and render twins of the
-same idea: a world of 150k blocks cannot afford a node per block. Both run at
-compile time, and both *free* the per-block nodes they absorb.
+## Directory Layout
 
-- **A surviving `MeshInstance3D` means that block was never merged** — a group
-  under `MIN_MERGE_BLOCKS` (2), a block carrying a neuron, or a scene visual.
-  Freeing it anyway is what made decor vanish on mobile only. Note an extent over
-  `MAX_MERGE_EXTENT` (40m) does **not** skip merging: those assemblies are
-  bucketed into `CHUNK_SIZE` (16m) chunks and merged per-chunk, and each chunk is
-  then subject to the same `MIN_MERGE_BLOCKS` floor.
-- **The collision merger collapses to one body per (layer, mask, stairs) group.**
-  Every shape and every layer/mask survives; the nodes do not.
-- **Neither runs in the Design Studio.** The picker raycasts against a body per
-  block, so `keep_collision_for_editor` disables stripping, which gates merging
-  too.
+- `core/`: `Block` resource, `BlockCategories`, `BlockValidator`
+- `config/`: `BlockLayers` (game-agnostic collision layer registry)
+- `io/`: `BlockFile` (JSON <-> `Block` + assembly expansion + `overrides` + `extra_children` + `deleted_children`)
+- `building/`: `BlockBuilder`, `BlockVisuals`, `BlockMaterials`, `BlockMeshMerger`, `BlockCollisionMerger`, `BlockShapeGen`
+- `registry/`: `BlockRegistry` (spatial hash grid + category buckets + O(N) clear)
+- `runtime/`: `BlockBehavior`, `BlockBehaviorRegistry`, `BlockBehaviorRuntime`
+- `tests/`: Standalone zero-dep CI runner (`run_standalone_ci.sh`), core/mesh-merger/collision-merger suites
 
-## Tint rides in ARRAY_CUSTOM0
+Optional add-on (lives outside `addons/blocks`): `addons/blocks_sdf/` (`BlockSdfBlender`).
 
-A block whose **only** material override is `color_tint` must not get its own
-`ShaderMaterial`. Doing so mints one material per `(id, tint)` pair, so every tint
-becomes its own merge group and its own draw call — that was 65% of the hub's
-mesh outputs before GC-91.
+## Running Tests
 
-Group those blocks under the **base** material and carry the tint as a vertex
-attribute in `ARRAY_CUSTOM0`. The consuming shader reads it in `vertex()` and falls
-back to the `tint_color` uniform when unstamped.
-
-The encoding is **one float** per vertex, `BlockMeshMerger.TINT_FORMAT`
-(`ARRAY_CUSTOM_R_FLOAT`), written by `pack_tint()`: `1 + r8·65536 + g8·256 + b8`,
-and `0` for unstamped. Never go back to a 4-byte packed format such as RGBA8.
-Godot 4.6's GLES3 driver binds any 4-byte custom format as **one** component
-(`mesh_storage.cpp`: `size = fmtsize / sizeof(float)`). Every phone runs that
-driver (gl_compatibility), and the GC-91 RGBA8 stamp shipped this way:
-- A stamp read as `(r, 0, 0, 1)`, so every tinted surface drew red.
-- A mesh with no CUSTOM0 read GL's default `(0, 0, 0, 1)`. Its `a = 1` passed the
-  old stamped test, so every other block drew black.
-
-Desktops (Forward+) never showed either. The fix landed 2026-09-28; the evidence
-is in the consumer's `docs/gotchas.md`, "Blocks draw red or black on a phone".
-
-A block with any *other* override — roughness, metallic, noise — keeps its forked
-material. Those genuinely differ.
-
-## Geometry changes are invisible to the cache
-
-The consumer's world cache hashes declared JSON content, not this library's code.
-Change how a primitive is **built** — tessellation, subdivision, vertex layout —
-and every cached copy keeps the old geometry while reporting success. The
-consumer must bump its cache version constant in the same change. Both of the
-last two bumps were exactly this: box subdivision, then sphere/dome/capsule
-tessellation.
-
-## Size fields are not extents
-
-`size.x` is a **radius** for cylinder, capsule, sphere and dome — it maps straight
-to `radius` in `block_builder.gd`. It is a half-extent only for boxes.
-
-## Tests are the gate
-
-800+ tests ship with the library and `/block-test` runs them headlessly. Run them
-after any change in `building/`, `core/`, or `physics/` — the mergers in
-particular have failure modes that are invisible until a specific world shape hits
-them, which is why the suites carry so many fixtures.
+```bash
+# Zero-dependency standalone CI (recommended — runs in an empty Godot project)
+./addons/blocks/tests/run_standalone_ci.sh
+```

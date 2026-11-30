@@ -82,20 +82,8 @@ const CATEGORY_MAP := {
 	"tree": BlockCategories.TREE_CAT,
 }
 
-const LAYER_MAP := {
-	"WORLD": CollisionLayers.WORLD,
-	"PLATFORM": CollisionLayers.PLATFORM,
-	"TRUNK": CollisionLayers.TRUNK,
-	"BRIDGE": CollisionLayers.BRIDGE,
-	"PLAYER": CollisionLayers.PLAYER,
-	"NPC": CollisionLayers.NPC,
-	"WATER": CollisionLayers.WATER,
-	"TRIGGER": CollisionLayers.TRIGGER,
-	"ONEWAY": CollisionLayers.ONEWAY,
-	# Pocket rooms (FrogMog GC-178): solid only for a player who walked in through the room's doorway. A literal, not
-	# CollisionLayers.POCKET, so a consumer whose CollisionLayers predates the constant still parses this file.
-	"POCKET": 14,
-}
+## Layer names resolve dynamically through BlockLayers.resolve() so the library
+## carries no game-specific collision layer constants.
 
 
 ## Load and parse a unified `world-node-v1` JSON file. Returns the parsed
@@ -168,8 +156,8 @@ static func file_to_block(data: Dictionary) -> Block:
 	block.collision_offset = _arr_to_vec3(collision.get("offset", [0, 0, 0]))
 	block.interaction = INTERACT_MAP.get(str(collision.get("interaction", "solid")),
 			BlockCategories.INTERACT_SOLID)
-	block.collision_layer = LAYER_MAP.get(str(collision.get("layer", "WORLD")),
-			CollisionLayers.WORLD)
+	block.collision_layer = BlockLayers.resolve(str(collision.get("layer", "WORLD")),
+			BlockLayers.DEFAULT_WORLD)
 	block.server_collidable = bool(collision.get("server_collidable", true))
 
 	# Visual
@@ -248,17 +236,10 @@ static func file_to_block(data: Dictionary) -> Block:
 		block.rotation_y = deg_to_rad(float(placement.get("rotation_y", 0.0)))
 	block.scale_factor = float(placement.get("scale_factor", 1.0))
 
-	# LOD / Cellular
-	var lod: Dictionary = props.get("lod", {}) as Dictionary
-	block.min_size = _arr_to_vec3(lod.get("min_size", [0.1, 0.1, 0.1]))
-	block.dna = lod.get("dna", {}) as Dictionary
-
-	# Neuron
-	var neuron_data: Dictionary = props.get("neuron", {}) as Dictionary
-	if not neuron_data.is_empty():
-		var neuron := BlockNeuron.new()
-		neuron.init_from_file(neuron_data, block.block_id)
-		block.neuron = neuron
+	# Per-block game parameters (replaces legacy neuron.options)
+	var params_data: Dictionary = props.get("params", {}) as Dictionary
+	if not params_data.is_empty():
+		block.params = params_data.duplicate(true)
 
 	# Light
 	var light_data: Dictionary = props.get("light", {}) as Dictionary
@@ -276,21 +257,6 @@ static func file_to_block(data: Dictionary) -> Block:
 		if light_data.has("spot_angle"):
 			lc["spot_angle"] = float(light_data["spot_angle"])
 		block.light_config = lc
-
-	# Validators (placement rules from JSON)
-	var validators: Array = props.get("validators", []) as Array
-	for v in validators:
-		var rule_name: String = ""
-		var params: Dictionary = {}
-		if v is String:
-			rule_name = v
-		elif v is Dictionary:
-			rule_name = str(v.get("type", ""))
-			params = v.get("params", {}) as Dictionary
-		if not rule_name.is_empty():
-			var rule = BlockPlacementRule.create(rule_name, params)
-			if rule:
-				block.placement_rules.append(rule)
 
 	# Source tracking (set externally via _source_path stamp on dict)
 	block.source_file = str(data.get("_source_path", ""))
@@ -333,19 +299,9 @@ static func file_to_assembly(data: Dictionary, element_resolver: Callable,
 	root.server_collidable = false
 	root.ensure_id()
 
-	# Assembly-level neuron.
-	var neuron_data: Dictionary = props.get("neuron", {}) as Dictionary
-	if not neuron_data.is_empty():
-		var neuron := BlockNeuron.new()
-		neuron.init_from_file(neuron_data, root.block_id)
-		root.neuron = neuron
-
-	# World position from neuron options (legacy assemblies could embed
-	# their world position in the neuron config — preserved for compat).
 	var world_pos := Vector3.ZERO
-	if neuron_data.has("options") and neuron_data["options"] is Dictionary \
-			and (neuron_data["options"] as Dictionary).has("world_position"):
-		world_pos = _arr_to_vec3((neuron_data["options"] as Dictionary)["world_position"])
+	if props.has("world_position"):
+		world_pos = _arr_to_vec3(props["world_position"])
 	root.position = world_pos
 	root.source_file = str(data.get("_source_path", ""))
 
@@ -374,35 +330,16 @@ static func file_to_assembly(data: Dictionary, element_resolver: Callable,
 		else:
 			child_def = children[child_def_idx] as Dictionary
 
-		# Pattern expansion: one JSON entry → many positioned children.
-		var expanded: Array = []
-		var is_pattern: bool = child_def.has("pattern")
-		if is_pattern:
-			expanded = BlockPatternExpander.expand(child_def)
-			if expanded.is_empty():
-				push_warning("[BlockFile] Pattern expansion produced 0 children for '%s' in %s"
-					% [str(child_def.get("ref", "?")), root.block_name])
-				continue
-		else:
-			expanded = [child_def]
+		var expanded: Array = [child_def]
 
-		# Per-instance override lookup. Pattern-expanded children can't carry
-		# per-instance overrides (one JSON entry → many positioned blocks
-		# means keying is ambiguous), so they skip the override pass with a
-		# warning if anyone tries.
+		# Per-instance override lookup (prefer child id, fall back to index).
 		var per_instance: Dictionary = {}
 		var child_id_key: String = str(child_def.get("id", ""))
 		if has_per_instance_overrides:
-			if is_pattern:
-				if child_overrides.has(str(child_def_idx)) or child_overrides.has(child_id_key):
-					push_warning("[BlockFile] Pattern-expanded child #%d (ref='%s') in '%s' carries a per-instance override but pattern children are not overridable. Override will be ignored." % [
-						child_def_idx, str(child_def.get("ref", "?")), root.block_name])
+			if not child_id_key.is_empty() and child_overrides.has(child_id_key):
+				per_instance = child_overrides[child_id_key] as Dictionary
 			else:
-				# Prefer name-keyed lookup (id), fall back to index-keyed.
-				if not child_id_key.is_empty() and child_overrides.has(child_id_key):
-					per_instance = child_overrides[child_id_key] as Dictionary
-				else:
-					per_instance = child_overrides.get(str(child_def_idx), {}) as Dictionary
+				per_instance = child_overrides.get(str(child_def_idx), {}) as Dictionary
 
 		for effective_child: Dictionary in expanded:
 			var element_ref: String = str(effective_child.get("ref", ""))
@@ -593,7 +530,7 @@ static func _set_block_property(block: Block, prop: String, value) -> void:
 		"collision_size":
 			block.collision_size = _arr_to_vec3(value)
 		"collision_layer", "layer":
-			block.collision_layer = LAYER_MAP.get(str(value), block.collision_layer)
+			block.collision_layer = BlockLayers.resolve(str(value), block.collision_layer)
 		"interaction":
 			block.interaction = INTERACT_MAP.get(str(value), block.interaction)
 		"server_collidable":
@@ -623,7 +560,7 @@ static func _set_block_dotted(block: Block, section: String, prop: String, value
 				"size": block.collision_size = _arr_to_vec3(value)
 				"offset": block.collision_offset = _arr_to_vec3(value)
 				"interaction": block.interaction = INTERACT_MAP.get(str(value), block.interaction)
-				"layer": block.collision_layer = LAYER_MAP.get(str(value), block.collision_layer)
+				"layer": block.collision_layer = BlockLayers.resolve(str(value), block.collision_layer)
 				"server_collidable": block.server_collidable = bool(value)
 		"visual":
 			match prop:
@@ -673,10 +610,8 @@ static func _set_block_dotted(block: Block, section: String, prop: String, value
 				"position": block.position = _arr_to_vec3(value)
 				"rotation_y": block.rotation_y = deg_to_rad(float(value))
 				"scale_factor": block.scale_factor = float(value)
-		"lod":
-			match prop:
-				"min_size": block.min_size = _arr_to_vec3(value)
-				"dna": block.dna = value if value is Dictionary else {}
+		"params":
+			block.params[prop] = value
 		"audio":
 			match prop:
 				"material": block.audio_material = str(value)

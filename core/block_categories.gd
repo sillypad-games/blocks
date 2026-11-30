@@ -45,18 +45,9 @@ const CREATOR_AI := 1
 const CREATOR_SYSTEM := 2
 
 
-## Map interaction type to its default collision layer.
+## Map interaction type to its default collision layer (delegates to BlockLayers).
 static func default_layer(interaction_type: int) -> int:
-	match interaction_type:
-		INTERACT_SOLID: return CollisionLayers.WORLD
-		INTERACT_WALKABLE: return CollisionLayers.PLATFORM
-		INTERACT_CLIMBABLE: return CollisionLayers.TRUNK
-		INTERACT_TRIGGER: return CollisionLayers.TRIGGER
-		INTERACT_DESTRUCTIBLE: return CollisionLayers.WORLD
-		INTERACT_WATER: return CollisionLayers.WATER
-		INTERACT_ONE_WAY: return CollisionLayers.PLATFORM
-		INTERACT_BRIDGE: return CollisionLayers.BRIDGE
-		_: return CollisionLayers.WORLD
+	return BlockLayers.default_for_interaction(interaction_type)
 
 
 static func category_name(cat: int) -> String:

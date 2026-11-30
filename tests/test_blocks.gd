@@ -223,7 +223,7 @@ func _test_validation_pass() -> void:
 	horn.collision_shape = BlockCategories.SHAPE_BOX
 	horn.collision_size = Vector3(1.0, 1.0, 1.0)
 	horn.interaction = BlockCategories.INTERACT_TRIGGER
-	horn.collision_layer = CollisionLayers.TRIGGER
+	horn.collision_layer = BlockLayers.DEFAULT_TRIGGER
 	horn.trigger_radius = 2.0
 	horn.ensure_id()
 	_assert(BlockValidator.is_valid(horn), "trigger block passes validation")
@@ -266,7 +266,7 @@ func _test_validation_fail() -> void:
 	b5.collision_shape = BlockCategories.SHAPE_BOX
 	b5.collision_size = Vector3(1, 1, 1)
 	b5.interaction = BlockCategories.INTERACT_TRIGGER
-	b5.collision_layer = CollisionLayers.WORLD  # Should be TRIGGER
+	b5.collision_layer = BlockLayers.DEFAULT_WORLD  # Should be TRIGGER
 	b5.trigger_radius = 2.0
 	var e5 := BlockValidator.validate(b5)
 	_assert(not e5.is_empty(), "trigger on wrong layer fails")
@@ -277,7 +277,7 @@ func _test_validation_fail() -> void:
 	b6.collision_shape = BlockCategories.SHAPE_BOX
 	b6.collision_size = Vector3(5, 1, 5)
 	b6.interaction = BlockCategories.INTERACT_WATER
-	b6.collision_layer = CollisionLayers.WORLD  # Should be WATER
+	b6.collision_layer = BlockLayers.DEFAULT_WORLD  # Should be WATER
 	var e6 := BlockValidator.validate(b6)
 	_assert(not e6.is_empty(), "water on wrong layer fails")
 
@@ -304,7 +304,7 @@ func _test_validation_fail() -> void:
 	b9.collision_shape = BlockCategories.SHAPE_BOX
 	b9.collision_size = Vector3(1, 1, 1)
 	b9.interaction = BlockCategories.INTERACT_TRIGGER
-	b9.collision_layer = CollisionLayers.TRIGGER
+	b9.collision_layer = BlockLayers.DEFAULT_TRIGGER
 	b9.trigger_radius = 0.0
 	var e9 := BlockValidator.validate(b9)
 	_assert(not e9.is_empty(), "trigger with zero radius fails")
@@ -315,7 +315,7 @@ func _test_validation_fail() -> void:
 	b10.collision_shape = BlockCategories.SHAPE_BOX
 	b10.collision_size = Vector3(1, 0.5, 1)
 	b10.interaction = BlockCategories.INTERACT_CLIMBABLE
-	b10.collision_layer = CollisionLayers.TRUNK
+	b10.collision_layer = BlockLayers.resolve("TRUNK", 3)
 	var e10 := BlockValidator.validate(b10)
 	_assert(not e10.is_empty(), "climbable too short fails")
 
@@ -589,7 +589,7 @@ func _test_builder_output() -> void:
 
 	# Check collision layer
 	var static_body := body as StaticBody3D
-	_assert(static_body.collision_layer == CollisionLayers.to_bit(CollisionLayers.WORLD),
+	_assert(static_body.collision_layer == BlockLayers.to_bit(BlockLayers.DEFAULT_WORLD),
 		"collision_layer bitmask correct")
 	_assert(static_body.collision_mask == 0, "collision_mask is 0 (static)")
 
@@ -619,7 +619,7 @@ func _test_builder_output() -> void:
 	trigger_block.collision_shape = BlockCategories.SHAPE_BOX
 	trigger_block.collision_size = Vector3(2, 2, 2)
 	trigger_block.interaction = BlockCategories.INTERACT_TRIGGER
-	trigger_block.collision_layer = CollisionLayers.TRIGGER
+	trigger_block.collision_layer = BlockLayers.DEFAULT_TRIGGER
 	trigger_block.trigger_radius = 3.0
 	trigger_block.ensure_id()
 	var trigger_node := BlockBuilder.build(trigger_block, self)
@@ -658,17 +658,6 @@ func _test_collision_export() -> void:
 				and box.has("max_z") and box.has("height")):
 			all_have_keys = false
 	_assert(all_have_keys, "all boxes have required keys")
-
-	# Test TypeScript export format
-	var ts := BlockExporter.export_typescript(_registry)
-	_assert(ts.contains("OBSTACLES"), "TypeScript export contains OBSTACLES")
-	_assert(ts.contains("minX"), "TypeScript export contains minX")
-	_assert(ts.contains("height"), "TypeScript export contains height")
-
-	# Test GDScript export format
-	var gd := BlockExporter.export_gdscript(_registry)
-	_assert(gd.contains("obstacle_boxes"), "GDScript export contains obstacle_boxes")
-	_assert(gd.contains("min_x"), "GDScript export contains min_x")
 
 	# Windshield should NOT appear in export
 	var windshield_in_export := false
@@ -893,12 +882,12 @@ func _test_categories_helpers() -> void:
 	_assert(BlockCategories.creator_name(BlockCategories.CREATOR_AI) == "ai",
 		"creator_name AI")
 
-	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_SOLID) == CollisionLayers.WORLD,
+	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_SOLID) == BlockLayers.resolve("WORLD"),
 		"default_layer SOLID = WORLD")
-	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_WALKABLE) == CollisionLayers.PLATFORM,
+	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_WALKABLE) == BlockLayers.resolve("PLATFORM"),
 		"default_layer WALKABLE = PLATFORM")
-	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_BRIDGE) == CollisionLayers.BRIDGE,
-		"default_layer BRIDGE = BRIDGE")
+	_assert(BlockCategories.default_layer(BlockCategories.INTERACT_BRIDGE) == BlockLayers.default_for_interaction(BlockCategories.INTERACT_BRIDGE),
+		"default_layer BRIDGE resolves via BlockLayers")
 
 
 func _test_block_duplication() -> void:

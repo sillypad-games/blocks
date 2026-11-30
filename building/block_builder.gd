@@ -14,10 +14,6 @@ static var organic_mesh_dir: String = ""
 ## Build a Node3D subtree from a Block definition and attach to parent.
 ## Returns the root Node3D.
 static func build(block: Block, parent: Node3D) -> Node3D:
-	# Skip subdivided parents — they've been replaced by child blocks
-	if not block.child_lod_ids.is_empty() and not block.active:
-		return null
-
 	var root := Node3D.new()
 	root.name = block.block_name if not block.block_name.is_empty() else block.block_id
 	root.position = block.position
@@ -51,10 +47,6 @@ static func build(block: Block, parent: Node3D) -> Node3D:
 
 	# Store reference
 	block.node = root
-
-	# Initialize neuron if present
-	if block.neuron != null:
-		block.neuron.activate()
 
 	return root
 
@@ -128,16 +120,16 @@ static func _build_collision(root: Node3D, block: Block) -> void:
 	if is_trigger:
 		var area := Area3D.new()
 		area.name = "TriggerArea"
-		area.collision_layer = CollisionLayers.to_bit(block.collision_layer)
+		area.collision_layer = BlockLayers.to_bit(block.collision_layer)
 		area.collision_mask = _compute_mask(block)
 		if area.collision_mask == 0:
 			# Triggers should at least detect players by default
-			area.collision_mask = CollisionLayers.trigger_mask()
+			area.collision_mask = BlockLayers.trigger_mask()
 		body = area
 	else:
 		var static_body := StaticBody3D.new()
 		static_body.name = "Body"
-		static_body.collision_layer = CollisionLayers.to_bit(block.collision_layer)
+		static_body.collision_layer = BlockLayers.to_bit(block.collision_layer)
 		static_body.collision_mask = _compute_mask(block)
 		# Blocks tagged "stairs" opt into the player's auto step-up: the local
 		# stepper only climbs onto surfaces in this group. Anything untagged
@@ -508,7 +500,7 @@ static func _compute_mask(block: Block) -> int:
 		return 0
 	var mask := 0
 	for layer in block.collision_mask_layers:
-		mask |= CollisionLayers.to_bit(layer)
+		mask |= BlockLayers.to_bit(layer)
 	return mask
 
 
