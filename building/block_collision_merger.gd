@@ -17,6 +17,7 @@ const META_MERGED := "merged_collision"
 const META_SHAPE_IDS := "shape_block_ids"
 const META_SHAPE_SURFACES := "shape_surfaces"
 const META_SHAPE_PLACEMENTS := "shape_placements"
+const META_SHAPE_CONTAINERS := "shape_containers"
 const STAIR_GROUP := "stair_walkable"
 
 ## Result of merge(): counts for the caller's report line.
@@ -93,11 +94,14 @@ static func merge(root: Node3D, blocks: Array = [], skip_block_ids: Dictionary =
 		var ids := PackedStringArray()
 		var surfaces := PackedStringArray()
 		var placements := PackedStringArray()
+		var containers := PackedStringArray()
 		for b in members:
 			var parent_node: Node = b.get_parent()
 			var block_id: String = str(parent_node.get_meta("block_id", ""))
 			var surface: String = _resolve_surface(parent_node, block_id, block_by_id)
-			var placement: String = _resolve_placement(parent_node, root)
+			var container_node: Node = _resolve_container_node(parent_node, root)
+			var placement: String = _placement_id_of(container_node)
+			var container_path: String = String(root.get_path_to(container_node)) if container_node != null else ""
 			for sc in b.get_children():
 				if not (sc is CollisionShape3D):
 					continue
@@ -111,15 +115,14 @@ static func merge(root: Node3D, blocks: Array = [], skip_block_ids: Dictionary =
 				ids.append(block_id)
 				surfaces.append(surface)
 				placements.append(placement)
+				containers.append(container_path)
+				# Retain only active added shapes so _held_shapes stays 1:1 with shape_idx.
+				_retain(merged, cs.shape)
 				res.shapes += 1
-			# Keep the Shape resources alive: the per-block CollisionShape3D
-			# node held the only reference. Park them on the merged body.
-			for sc2 in b.get_children():
-				if sc2 is CollisionShape3D and (sc2 as CollisionShape3D).shape != null:
-					_retain(merged, (sc2 as CollisionShape3D).shape)
 		merged.set_meta(META_SHAPE_IDS, ids)
 		merged.set_meta(META_SHAPE_SURFACES, surfaces)
 		merged.set_meta(META_SHAPE_PLACEMENTS, placements)
+		merged.set_meta(META_SHAPE_CONTAINERS, containers)
 		res.bodies_out += 1
 
 		# 3. Free the per-block bodies (and optionally their now-empty block roots).
@@ -156,6 +159,12 @@ static func placement_at(body: Object, shape_idx: int) -> String:
 	return _meta_array_at(body, META_SHAPE_PLACEMENTS, shape_idx)
 
 
+## Relative NodePath from the merge root to the hit shape's placement container, "" otherwise.
+## Uniquely identifies the container even when placement IDs repeat across structures.
+static func container_path_at(body: Object, shape_idx: int) -> String:
+	return _meta_array_at(body, META_SHAPE_CONTAINERS, shape_idx)
+
+
 static func _meta_array_at(body: Object, meta_key: String, shape_idx: int) -> String:
 	if body == null or not (body is Node) or not (body as Node).has_meta(meta_key):
 		return ""
@@ -181,6 +190,10 @@ static func remove_shapes_of(body: StaticBody3D, ids_set: Dictionary) -> int:
 	var surfaces: PackedStringArray = body.get_meta(META_SHAPE_SURFACES) if has_surfaces else PackedStringArray()
 	var has_placements: bool = body.has_meta(META_SHAPE_PLACEMENTS)
 	var placements: PackedStringArray = body.get_meta(META_SHAPE_PLACEMENTS) if has_placements else PackedStringArray()
+	var has_containers: bool = body.has_meta(META_SHAPE_CONTAINERS)
+	var containers: PackedStringArray = body.get_meta(META_SHAPE_CONTAINERS) if has_containers else PackedStringArray()
+	var has_held: bool = body.has_meta("_held_shapes")
+	var held: Array = body.get_meta("_held_shapes") if has_held else []
 	var rid := body.get_rid()
 	var removed := 0
 	# Walk from the end so indices below stay valid as we remove.
@@ -192,6 +205,10 @@ static func remove_shapes_of(body: StaticBody3D, ids_set: Dictionary) -> int:
 				surfaces.remove_at(i)
 			if has_placements and i < placements.size():
 				placements.remove_at(i)
+			if has_containers and i < containers.size():
+				containers.remove_at(i)
+			if has_held and i < held.size():
+				held.remove_at(i)
 			removed += 1
 	if removed > 0:
 		body.set_meta(META_SHAPE_IDS, ids)
@@ -199,6 +216,10 @@ static func remove_shapes_of(body: StaticBody3D, ids_set: Dictionary) -> int:
 			body.set_meta(META_SHAPE_SURFACES, surfaces)
 		if has_placements:
 			body.set_meta(META_SHAPE_PLACEMENTS, placements)
+		if has_containers:
+			body.set_meta(META_SHAPE_CONTAINERS, containers)
+		if has_held:
+			body.set_meta("_held_shapes", held)
 	return removed
 
 
@@ -217,17 +238,25 @@ static func _resolve_surface(parent_node: Node, block_id: String, block_by_id: D
 	return str(parent_node.get_meta("cc_material_id", ""))
 
 
-static func _resolve_placement(parent_node: Node, root: Node) -> String:
+static func _resolve_container_node(parent_node: Node, root: Node) -> Node:
 	var cur: Node = parent_node
 	while cur != null:
-		for k: String in ["assembly_placement_id", "cc_assembly_placement_id", "world_node_id"]:
-			if cur.has_meta(k):
-				var v: String = str(cur.get_meta(k))
-				if not v.is_empty():
-					return v
+		if not _placement_id_of(cur).is_empty():
+			return cur
 		if cur == root:
 			break
 		cur = cur.get_parent()
+	return null
+
+
+static func _placement_id_of(node: Node) -> String:
+	if node == null:
+		return ""
+	for k: String in ["assembly_placement_id", "cc_assembly_placement_id"]:
+		if node.has_meta(k):
+			var v: String = str(node.get_meta(k))
+			if not v.is_empty():
+				return v
 	return ""
 
 

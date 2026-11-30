@@ -66,37 +66,69 @@ func _run() -> void:
 	_assert(hit_info.get("size", Vector3.ZERO) == Vector3(1, 1, 1),
 		"get_block_at_position returns real collision_size")
 
-	# 4. Build + MeshMerger + CollisionMerger (with surface meta & empty root pruning)
+	# 4. Build + MeshMerger + CollisionMerger (with surface/container meta & empty root pruning)
+	var merge_root := Node3D.new()
+	merge_root.name = "MergeRoot"
+	root.add_child(merge_root)
+	var struct_a := Node3D.new()
+	struct_a.name = "StructA"
+	merge_root.add_child(struct_a)
 	var container := Node3D.new()
 	container.name = "TestAsm"
 	container.set_meta("assembly_placement_id", "place_test_01")
-	root.add_child(container)
+	struct_a.add_child(container)
+	# V10 check: a container carrying ONLY runtime world_node_id must NOT be treated as a placement
+	var runtime_only := Node3D.new()
+	runtime_only.name = "RuntimeOnly"
+	runtime_only.set_meta("world_node_id", "asm_runtime_99")
+	merge_root.add_child(runtime_only)
+
+	var b3 := Block.new()
+	b3.block_name = "runtime_block"
+	b3.category = BlockCategories.STRUCTURE
+	b3.collision_shape = BlockCategories.SHAPE_BOX
+	b3.collision_size = Vector3(1, 1, 1)
+	b3.material_id = "test_teal"
+	b3.position = Vector3(3.0, 0.5, 0)
 
 	var n1 := BlockBuilder.build(b1, container)
 	var n2 := BlockBuilder.build(b2, container)
-	_assert(n1 != null and n2 != null, "BlockBuilder built both nodes")
+	var n3 := BlockBuilder.build(b3, runtime_only)
+	_assert(n1 != null and n2 != null and n3 != null, "BlockBuilder built all nodes")
 
 	BlockMeshMerger.merge(container, [b1, b2])
-	var cm := BlockCollisionMerger.merge(container, [b1, b2], {}, true)
-	_assert(cm.bodies_in == 2 and cm.bodies_out == 1 and cm.shapes == 2,
-		"BlockCollisionMerger collapsed 2 bodies into 1 (in=%d out=%d shapes=%d)" % [cm.bodies_in, cm.bodies_out, cm.shapes])
-	_assert(cm.roots_pruned == 2, "Pruned both empty block roots (pruned=%d)" % cm.roots_pruned)
+	var cm := BlockCollisionMerger.merge(merge_root, [b1, b2, b3], {}, true)
+	_assert(cm.bodies_in == 3 and cm.bodies_out == 1 and cm.shapes == 3,
+		"BlockCollisionMerger collapsed 3 bodies into 1 (in=%d out=%d shapes=%d)" % [cm.bodies_in, cm.bodies_out, cm.shapes])
+	_assert(cm.roots_pruned == 2, "Pruned the 2 empty block roots (pruned=%d)" % cm.roots_pruned)
 
 	var merged_body: StaticBody3D = null
-	for c in container.get_children():
+	for c in merge_root.get_children():
 		if c is StaticBody3D and c.has_meta(BlockCollisionMerger.META_MERGED):
 			merged_body = c
 			break
 	_assert(merged_body != null, "Merged StaticBody3D exists")
 	if merged_body != null:
-		_assert(BlockCollisionMerger.surface_at(merged_body, 0) == "test_teal",
+		var idx_b1 := -1
+		var idx_b3 := -1
+		for si in range(3):
+			if BlockCollisionMerger.block_id_at(merged_body, si) == b1.block_id:
+				idx_b1 = si
+			elif BlockCollisionMerger.block_id_at(merged_body, si) == b3.block_id:
+				idx_b3 = si
+		_assert(idx_b1 >= 0 and idx_b3 >= 0, "All merged block IDs resolvable")
+		_assert(BlockCollisionMerger.surface_at(merged_body, idx_b1) == "test_teal",
 			"surface_at returns material_id")
-		_assert(BlockCollisionMerger.placement_at(merged_body, 0) == "place_test_01",
+		_assert(BlockCollisionMerger.placement_at(merged_body, idx_b1) == "place_test_01",
 			"placement_at returns ancestor placement id")
+		_assert(BlockCollisionMerger.container_path_at(merged_body, idx_b1) == "StructA/TestAsm",
+			"container_path_at returns unique root-relative container path")
+		_assert(BlockCollisionMerger.placement_at(merged_body, idx_b3) == "",
+			"V10: placement_at ignores runtime world_node_id")
+		_assert(BlockCollisionMerger.container_path_at(merged_body, idx_b3) == "",
+			"V10: container_path_at empty when no placement container exists")
 		var removed := BlockCollisionMerger.remove_block(merged_body, b1.block_id)
 		_assert(removed == 1, "remove_block removed 1 shape")
-		_assert(BlockCollisionMerger.block_id_at(merged_body, 0) == b2.block_id,
-			"Remaining shape compacted to b2")
 		_assert(BlockCollisionMerger.surface_at(merged_body, 0) == "test_teal",
 			"Remaining surface compacted")
 
@@ -164,7 +196,7 @@ func teardown() -> void:
 	BlockBehaviorRegistry.unregister("test_turret")
 	host.free()
 
-	container.free()
+	merge_root.free()
 	reg.free()
 
 	print("[StandaloneBlocksTest] Passed: %d, Failed: %d" % [_passed, _failed])

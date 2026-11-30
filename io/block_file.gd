@@ -19,10 +19,8 @@ class_name BlockFile
 ##         "audio":      { material },
 ##         "blend":      { blend_group, blend_mode },
 ##         "placement":  { position, rotation_y, scale_factor },
-##         "lod":        { min_size, dna },
-##         "neuron":     { ... },
-##         "light":      { type, color, energy, range, group, shadow, spot_angle },
-##         "validators": [ ... ]
+##         "params":     { ... },     // per-block game parameters
+##         "light":      { type, color, energy, range, group, shadow, spot_angle }
 ##       },
 ##       "children": [          // assemblies only
 ##         {
@@ -31,10 +29,9 @@ class_name BlockFile
 ##           "position":   [x,y,z],
 ##           "rotation_y": <deg>,       // unified: degrees
 ##           "scale_factor": 1.0,
-##           "overrides":  { "collision.size": [...], ... },
+##           "overrides":  { "collision.size": [...], "params.speed": 6.0, ... },
 ##           "blend":      { blend_group, blend_mode },
 ##           "light":      { ... },
-##           "pattern":    { ... },     // BlockPatternExpander config
 ##           "child_overrides":  { ... },
 ##           "extra_children":   [ ... ],
 ##           "deleted_children": [ ... ]
