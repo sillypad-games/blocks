@@ -1,4 +1,4 @@
-# Blocks v2 (`addons/blocks`)
+# Blocks (`addons/blocks`)
 
 Standalone, zero-dependency Godot 4.6+ declarative world-building library.
 
@@ -11,7 +11,7 @@ Standalone, zero-dependency Godot 4.6+ declarative world-building library.
    - Placement-invariant per-block visual seed rides in `ARRAY_COLOR`.
    - `BlockBuilder` uses `add_to_group(..., true)` for groups that must survive `PackedScene` serialization (e.g. `"stair_walkable"`).
    - Box primitives use explicit `subdivide_width/height/depth = 0`; round shapes use explicit `24x12` tessellation.
-   - `BlockMeshMerger` skips blocks tagged `"no_merge"`; `BlockCollisionMerger` skips blocks tagged `"no_collision_merge"` and protects `cc_behavior_host` subtrees from empty-root pruning.
+   - `BlockMeshMerger` skips blocks tagged `"no_merge"`; `BlockCollisionMerger` skips blocks tagged `"no_collision_merge"`, tracks container paths via `META_SHAPE_CONTAINERS` (`container_path_at()`), only resolves placement IDs from `assembly_placement_id` / `cc_assembly_placement_id` (never runtime `world_node_id`), and protects `cc_behavior_host` subtrees from empty-root pruning.
 
 ## Directory Layout
 
@@ -23,11 +23,9 @@ Standalone, zero-dependency Godot 4.6+ declarative world-building library.
 - `runtime/`: `BlockBehavior`, `BlockBehaviorRegistry`, `BlockBehaviorRuntime`
 - `tests/`: Standalone zero-dep CI runner (`run_standalone_ci.sh`), core/mesh-merger/collision-merger suites
 
-Optional add-on (lives outside `addons/blocks`): `addons/blocks_sdf/` (`BlockSdfBlender`).
-
 ## Running Tests
 
 ```bash
 # Zero-dependency standalone CI (recommended — runs in an empty Godot project)
-./addons/blocks/tests/run_standalone_ci.sh
+./tests/run_standalone_ci.sh
 ```
