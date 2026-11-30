@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="Blocks" width="300">
+</p>
+
 # Blocks for Godot 4
 
 **Blocks** is a zero-dependency declarative world-building library for Godot 4. Author geometry and assemblies in clean JSON, build them into optimized Godot 3D scenes with chunked mesh merging and nodeless `PhysicsServer3D` compound collision, and attach interactive gameplay via composable `BlockBehavior` scripts.
