@@ -26,9 +26,12 @@ func _ready() -> void:
 	_test_voxel_slicer_skips()
 	await _test_mesh_merger_tracking_hide_scorch_restore()
 	await _test_mesh_merger_chunked_tracking()
+	await _test_mesh_merger_batch_edit()
+	_test_mesh_merger_two_span_block()
 	await _test_destruction_blast_hp_and_immunity()
 	await _test_destruction_four_pillar_collapse_and_reset()
 	await _test_destruction_explosive_chains_and_registry_overload()
+	await _test_destruction_world_cache()
 
 	print("")
 	print("=".repeat(60))
@@ -295,6 +298,190 @@ func _test_mesh_merger_chunked_tracking() -> void:
 	asm.free()
 
 
+func _test_mesh_merger_batch_edit() -> void:
+	_section("BlockMeshMerger — One Batched Edit (hide + scorch + tint, cached index)")
+
+	var asm := Node3D.new()
+	asm.name = "BatchAsm"
+	add_child(asm)
+
+	var blocks: Array = []
+	for i in range(5):
+		blocks.append(_make_box("batch_%d" % i, Vector3(1, 1, 1), Vector3(float(i), 0.5, 0.0),
+			PackedStringArray(["destructible"]), "brick"))
+		BlockBuilder.build(blocks[i], asm)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(asm, blocks, true)
+
+	var indices := BlockMeshMerger.collect_destruct_indices(asm)
+	_assert(indices.size() == 1 and is_same(indices[0], asm.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)),
+		"collect_destruct_indices hands back the live index of the merged root")
+	var idx: Dictionary = indices[0]
+	var id_hide: String = blocks[0].block_id
+	var id_scorch: String = blocks[1].block_id
+	var id_tint: String = blocks[2].block_id
+	var id_both: String = blocks[3].block_id   # scorched AND tinted by the same call
+	var id_plain: String = blocks[4].block_id
+	var mi: MeshInstance3D = (idx[id_hide] as Array)[0]["mesh"] as MeshInstance3D
+	var orig := (mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var orig_colors: PackedColorArray = orig[Mesh.ARRAY_COLOR]
+	var orig_custom0: PackedFloat32Array = orig[Mesh.ARRAY_CUSTOM0]
+	var orig_verts: PackedVector3Array = orig[Mesh.ARRAY_VERTEX]
+
+	var tint := Color(1.0, 0.25, 0.0, 1.0)
+	# The root is not needed when the index is handed in.
+	var dirty := BlockMeshMerger.apply_batch_updates(
+		null,
+		[id_hide],
+		{id_hide: 0.7, id_scorch: 0.5, id_both: 0.5},
+		{id_tint: tint, id_both: tint},
+		indices
+	)
+	_assert(dirty == 1, "One merged surface, rebuilt once for the whole batch (got %d)" % dirty)
+
+	# Colours are compared in the tracked buffer, which is what gets uploaded: the mesh
+	# itself stores them as 8-bit, so a read-back is only good to 1/255.
+	var buf: Dictionary = (mi.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var colors: PackedColorArray = buf["colors"]
+	var custom0: PackedFloat32Array = buf["custom0"]
+	var now := (mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var verts: PackedVector3Array = now[Mesh.ARRAY_VERTEX]
+	var mesh_colors: PackedColorArray = now[Mesh.ARRAY_COLOR]
+	var uploaded := mesh_colors.size() == colors.size()
+	for vi in range(mini(mesh_colors.size(), colors.size())):
+		var d: Color = mesh_colors[vi] - colors[vi]
+		if absf(d.r) > 0.005 or absf(d.g) > 0.005 or absf(d.b) > 0.005:
+			uploaded = false
+	_assert(uploaded, "The rebuilt surface carries the buffer's colours (to 8 bits)")
+
+	var rec_hide: Dictionary = (idx[id_hide] as Array)[0]
+	var hidden_ok := true
+	for vi in range(int(rec_hide["v_start"]), int(rec_hide["v_start"]) + int(rec_hide["v_count"])):
+		if verts[vi] != Vector3.ZERO:
+			hidden_ok = false
+	_assert(hidden_ok, "The hidden block's vertices are collapsed")
+	_assert(not (buf["scorch_levels"] as Dictionary).has(id_hide),
+		"A block hidden by the call is not scorched by it")
+
+	# Every vertex of the scorched block is its ORIGINAL colour blended toward char,
+	# and its packed tint blended the same way: the per-vertex formula, exactly.
+	var char_tint := Color(0.10, 0.08, 0.07, 1.0)
+	var rec_s: Dictionary = (idx[id_scorch] as Array)[0]
+	var scorch_exact := true
+	for vi in range(int(rec_s["v_start"]), int(rec_s["v_start"]) + int(rec_s["v_count"])):
+		var oc: Color = orig_colors[vi]
+		var want := Color(lerpf(oc.r, 0.06, 0.5), lerpf(oc.g, 0.05, 0.5), lerpf(oc.b, 0.04, 0.5), oc.a)
+		var want0: float = BlockMeshMerger.pack_tint(BlockMeshMerger.unpack_tint(orig_custom0[vi]).lerp(char_tint, 0.5))
+		if not colors[vi].is_equal_approx(want) or not is_equal_approx(custom0[vi], want0):
+			scorch_exact = false
+	_assert(scorch_exact, "Scorch writes the per-vertex blend on every vertex of the block")
+
+	var packed_tint: float = BlockMeshMerger.pack_tint(tint)
+	var tint_exact := true
+	for bid: String in [id_tint, id_both]:
+		var rec_t: Dictionary = (idx[bid] as Array)[0]
+		for vi in range(int(rec_t["v_start"]), int(rec_t["v_start"]) + int(rec_t["v_count"])):
+			var want := Color(tint.r, tint.g, tint.b, orig_colors[vi].a)
+			if not colors[vi].is_equal_approx(want) or not is_equal_approx(custom0[vi], packed_tint):
+				tint_exact = false
+	_assert(tint_exact, "Tint writes the overlay colour and keeps each vertex's own alpha")
+	_assert(is_equal_approx(float((buf["scorch_levels"] as Dictionary).get(id_both, 0.0)), 0.5),
+		"A block scorched and tinted by one call shows the tint and keeps the scorch on record")
+
+	var rec_p: Dictionary = (idx[id_plain] as Array)[0]
+	var plain_ok := true
+	for vi in range(int(rec_p["v_start"]), int(rec_p["v_start"]) + int(rec_p["v_count"])):
+		if not colors[vi].is_equal_approx(orig_colors[vi]) or not verts[vi].is_equal_approx(orig_verts[vi]):
+			plain_ok = false
+	_assert(plain_ok, "A block the batch did not name is untouched")
+
+	# Clearing the overlay brings the recorded scorch back on the block that had both.
+	BlockMeshMerger.clear_tint_overlay(asm)
+	var c_colors: PackedColorArray = buf["colors"]
+	var rec_b: Dictionary = (idx[id_both] as Array)[0]
+	var vb: int = int(rec_b["v_start"])
+	var ocb: Color = orig_colors[vb]
+	_assert(c_colors[vb].is_equal_approx(Color(lerpf(ocb.r, 0.06, 0.5), lerpf(ocb.g, 0.05, 0.5), lerpf(ocb.b, 0.04, 0.5), ocb.a)),
+		"clear_tint_overlay shows the scorch that was recorded under the tint")
+	var rec_t2: Dictionary = (idx[id_tint] as Array)[0]
+	_assert(c_colors[int(rec_t2["v_start"])].is_equal_approx(orig_colors[int(rec_t2["v_start"])]),
+		"clear_tint_overlay restores a block that was only tinted")
+
+	_assert(BlockMeshMerger.apply_batch_updates(asm, [], {}, {}) == 0, "An empty batch does nothing")
+	_assert(BlockMeshMerger.apply_batch_updates(asm, [id_hide], {}, {}) == 0,
+		"Hiding an already-hidden block rebuilds nothing")
+
+	asm.free()
+
+
+## A block whose visuals are two meshes lands in one merged surface as TWO spans.
+## Hiding it must take both. (The old per-span loop marked the block hidden on the
+## first span and then skipped the second as "already hidden".)
+func _test_mesh_merger_two_span_block() -> void:
+	_section("BlockMeshMerger — A Block With Two Spans In One Surface")
+
+	var asm := Node3D.new()
+	asm.name = "TwoSpanAsm"
+	add_child(asm)
+
+	# Three quads in a row: twin | other | twin.
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var idxs := PackedInt32Array()
+	for q in range(3):
+		var x0: float = float(q) * 2.0
+		var base: int = verts.size()
+		verts.append_array([Vector3(x0, 0, 0), Vector3(x0 + 1.0, 0, 0), Vector3(x0 + 1.0, 1, 0), Vector3(x0, 1, 0)])
+		for _n in range(4):
+			normals.append(Vector3(0, 0, 1))
+		idxs.append_array([base, base + 1, base + 2, base, base + 2, base + 3])
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_INDEX] = idxs
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mi := MeshInstance3D.new()
+	mi.mesh = am
+	asm.add_child(mi)
+
+	var span_ids: Array[String] = ["twin", "other", "twin"]
+	var span_centers: Array[Vector3] = [Vector3(0.5, 0.5, 0), Vector3(2.5, 0.5, 0), Vector3(4.5, 0.5, 0)]
+	BlockMeshMerger._register_tracked_mesh(asm, mi, span_ids,
+		PackedInt32Array([4, 4, 4]), PackedInt32Array([6, 6, 6]), span_centers)
+	_assert(mi.has_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS), "The hand-built mesh is tracked")
+	var idx: Dictionary = asm.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX, {})
+	_assert((idx.get("twin", []) as Array).size() == 2, "The block has two spans in the surface")
+
+	_assert(BlockMeshMerger.hide_blocks(asm, ["twin"]) == 1, "hide_blocks counts the block once")
+	var after := am.surface_get_arrays(0)
+	var a_verts: PackedVector3Array = after[Mesh.ARRAY_VERTEX]
+	var a_idx: PackedInt32Array = after[Mesh.ARRAY_INDEX]
+	var both_gone := true
+	for vi in [0, 1, 2, 3, 8, 9, 10, 11]:
+		if a_verts[vi] != Vector3.ZERO:
+			both_gone = false
+	for ii in range(0, 6):
+		if a_idx[ii] != 0:
+			both_gone = false
+	for ii in range(12, 18):
+		if a_idx[ii] != 0:
+			both_gone = false
+	_assert(both_gone, "Both spans of the block are hidden, not just the first")
+	var other_ok := true
+	for vi in range(4, 8):
+		if not a_verts[vi].is_equal_approx(verts[vi]):
+			other_ok = false
+	for ii in range(6, 12):
+		if a_idx[ii] != idxs[ii]:
+			other_ok = false
+	_assert(other_ok, "The block between them is untouched")
+	_assert(BlockMeshMerger.hide_blocks(asm, ["twin"]) == 0, "Hiding it again does nothing")
+
+	asm.free()
+
+
 # =========================================================================
 # 3. BlockDestructionSystem Tests
 # =========================================================================
@@ -532,3 +719,86 @@ func _test_destruction_explosive_chains_and_registry_overload() -> void:
 
 	root.free()
 	reg.free()
+
+
+## The destruction system looks the world up once: the merged meshes' index and
+## which merged body holds each block's collision shape. These check that the lookup
+## is reused, that it notices a world rebuilt under it, and that it can be refreshed.
+func _test_destruction_world_cache() -> void:
+	_section("BlockDestructionSystem — World Lookup Is Cached, Checked And Refreshable")
+
+	var root := Node3D.new()
+	root.name = "CacheRoot"
+	add_child(root)
+
+	var floor_b := _make_box("cache_floor", Vector3(30, 1, 30), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete")
+	var blocks: Array = [floor_b]
+	var crates: Array[Block] = []
+	for i in range(6):
+		var c := _make_box("cache_crate_%d" % i, Vector3(1, 1, 1), Vector3(float(i) * 4.0 - 10.0, 0.5, 0),
+			PackedStringArray(["destructible"]), "wood", {"hp": 20.0})
+		crates.append(c)
+		blocks.append(c)
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0, "use_structural_fea": false})
+
+	var body: StaticBody3D = null
+	for ch in root.get_children():
+		if ch is StaticBody3D and ch.has_meta(BlockCollisionMerger.META_MERGED):
+			body = ch
+	_assert(body != null and PhysicsServer3D.body_get_shape_count(body.get_rid()) == 7,
+		"One merged body holds all 7 shapes")
+	_assert(sys._shape_bodies.size() == 7 and sys._shape_bodies.get(crates[0].block_id) == body,
+		"setup() recorded which body holds each block's shape")
+
+	sys.apply_blast(crates[0].position, 1.0, 100.0)
+	_assert(sys.is_destroyed(crates[0].block_id), "Blast 1 destroys crate 0")
+	_assert(PhysicsServer3D.body_get_shape_count(body.get_rid()) == 6, "...and its collision shape is gone")
+	var cached: Array[Dictionary] = sys._mesh_indices
+	_assert(cached.size() == 1, "The mesh index was collected on the first blast")
+
+	sys.apply_blast(crates[1].position, 1.0, 100.0)
+	_assert(is_same(sys._world_mesh_indices()[0], cached[0]), "Blast 2 reuses the same index")
+	_assert(PhysicsServer3D.body_get_shape_count(body.get_rid()) == 5, "Blast 2 removes its shape through the body map")
+	var idx: Dictionary = root.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)
+	var mi: MeshInstance3D = (idx[crates[1].block_id] as Array)[0]["mesh"] as MeshInstance3D
+	var buf: Dictionary = (mi.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	_assert((buf["hidden_blocks"] as Dictionary).has(crates[1].block_id), "...and hides the block in its merged mesh")
+
+	# The world is rebuilt under the system: the root is handed a different index.
+	var rebuilt: Dictionary = idx.duplicate()
+	root.set_meta(BlockMeshMerger.META_DESTRUCT_INDEX, rebuilt)
+	_assert(is_same(sys._world_mesh_indices()[0], rebuilt), "A root handed a new index is noticed without a refresh")
+
+	# A second merged root appears after setup(): found only once the cache is refreshed.
+	var annex := Node3D.new()
+	annex.name = "Annex"
+	root.add_child(annex)
+	var annex_block := _make_box("annex_brick", Vector3(1, 1, 1), Vector3(0, 0.5, 8), PackedStringArray(["destructible"]), "brick")
+	var annex_block_2 := _make_box("annex_brick_2", Vector3(1, 1, 1), Vector3(1, 0.5, 8), PackedStringArray(["destructible"]), "brick")
+	BlockBuilder.build(annex_block, annex)
+	BlockBuilder.build(annex_block_2, annex)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(annex, [annex_block, annex_block_2], true)
+	_assert(sys._world_mesh_indices().size() == 1, "A merged root added after setup() is not seen...")
+	sys.refresh_world_cache()
+	_assert(sys._world_mesh_indices().size() == 2, "...until refresh_world_cache()")
+
+	# The merged body is freed behind the system's back: the next blast must still land.
+	body.free()
+	sys.apply_blast(crates[2].position, 1.0, 100.0)
+	_assert(sys.is_destroyed(crates[2].block_id), "A blast after the merged body was freed still destroys its block")
+	_assert(sys._shape_bodies.is_empty(), "...and the stale body map was rebuilt from what is left (nothing)")
+
+	sys.reset_all()
+	_assert(not sys.is_destroyed(crates[0].block_id) and not sys.is_destroyed(crates[2].block_id),
+		"reset_all restores the blocks")
+
+	root.free()

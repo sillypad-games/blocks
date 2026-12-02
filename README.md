@@ -14,8 +14,9 @@
 | **Config** | `config/block_layers.gd` | Game-agnostic collision layer registry (`BlockLayers.register()`, `resolve()`, `to_bit()`, `trigger_mask()`). Zero coupling to game enums. |
 | **I/O** | `io/block_file.gd` | JSON <-> `Block` & assembly loader supporting per-placement `child_overrides`, `extra_children`, `deleted_children`, and `params.<key>` overrides. |
 | **Building** | `building/block_builder.gd`, `block_visuals.gd`, `block_materials.gd`, `block_mesh_merger.gd`, `block_collision_merger.gd`, `block_shape_gen.gd` | Scene construction, shader-driven material palette, chunked `ArrayMesh` merging (`ARRAY_CUSTOM_R_FLOAT` tint + hidden-face culling), and `PhysicsServer3D` compound collision merging with O(1) `surface_at()` / `placement_at()` / `container_path_at()`, batch `remove_shapes_of()`, and optional `prune_empty_roots`. |
-| **Registry** | `registry/block_registry.gd` | Spatial hash grid + category buckets (`TERRAIN` through `TREE_CAT`) + O(N) `clear()`. |
+| **Registry** | `registry/block_registry.gd` | Spatial hash grid + category buckets (`TERRAIN` through `TREE_CAT`) + O(N) `clear()` + `unregister_many()` (one compaction pass per touched bucket, same end state as `unregister()` one by one). |
 | **Runtime** | `runtime/block_behavior.gd`, `block_behavior_registry.gd`, `block_behavior_runtime.gd` | Allowlisted, decoupled `Node3D` behavior attachment (`attach_to_tree`, `attach`, `detach`, `teardown`, named `find_part()`). |
+| **Destruction** | `runtime/block_destruction.gd`, `block_structural_solver.gd`, `block_dynamic_chunk.gd`, `building/block_voxel_slicer.gd` | Blast damage and collapse for merged worlds: `BlockVoxelSlicer` cuts big blocks into bricks, `BlockDestructionSystem` applies blasts (HP falloff, scorch, explosive chains) by editing the merged meshes and collision in place, `BlockStructuralSolver` decides what the remaining structure can no longer hold (a loose-FEA stress graph, progressive fracture waves), and `BlockDynamicChunk` turns a detached island into one tumbling `RigidBody3D`. See "Destruction" below. |
 
 ## Quick Start (Any Godot 4 Project)
 
@@ -52,10 +53,45 @@ BlockCollisionMerger.merge(asm_root, blocks)  # pass prune_empty_roots=true to p
 
 Tag any interactive or animated block in JSON (`"tags": ["no_merge", "no_collision_merge"]`) so `BlockMeshMerger` and `BlockCollisionMerger` leave its per-block `MeshInstance3D` and `StaticBody3D` untouched. Pass per-block tuning values in `"properties": { "params": { ... } }` and override per placement via `"params.<key>"`.
 
+## Destruction
+
+```gdscript
+# Blocks that should break carry the "destructible" tag (and optional params.hp).
+# Merge with tracking so single blocks can be hidden inside a merged mesh.
+BlockMeshMerger.merge(world_root, blocks, true)
+BlockCollisionMerger.merge(world_root, blocks)
+
+var destruction := BlockDestructionSystem.new()
+destruction.setup(world_root, blocks, {
+    "ground_y": 0.0,
+    "defer_fracture_waves": true,   # you play the waves; false commits them in the call
+    "async_fracture": true,         # solve the waves on a worker thread
+})
+
+var hit := destruction.apply_blast(impact_pos, 4.5, 110.0)
+# hit.destroyed / hit.collapsed are gone already. With async_fracture the waves are
+# still being solved: hit.pending_fracture_id != 0 and hit.fracture_waves is empty.
+
+func _process(_delta: float) -> void:
+    for done in destruction.poll_fracture_results():
+        for wave in done.fracture_waves:
+            # at wave.delay_sec after the blast (done.elapsed_sec has already passed):
+            destruction.commit_fracture_wave(wave)
+```
+
+What to know before using it:
+
+- **What a blast costs the main thread.** `apply_blast()` removes what the blast destroyed and whatever lost its support outright. The progressive fracture waves (what cracks off next, up to 6 waves 0.14 s apart) are the expensive part: with `"async_fracture": true` they are solved on `WorkerThreadPool` and handed back by `poll_fracture_results()`. Leave it off and the same waves are solved inside the call. The result is the same either way.
+- **A later blast on the same building supersedes a pending solve.** The first blast's unsolved waves are dropped and one cascade is solved from the building as both blasts left it. Buildings are independent: a blast on one never touches a solve, or an in-flight prediction, for another.
+- **Predicting a rocket.** `begin_predictive_blast(key, predicted_pos, radius, damage)` at launch solves the whole blast on a worker while the rocket flies; pass `{"prediction_key": key}` to `apply_blast()` and it is adopted if the impact landed where predicted and nothing changed that building in between.
+- **The world is looked up once.** The system remembers the merged meshes' block index and which merged collision body holds each block's shape, so a blast does not walk the scene tree. It notices a merged mesh or body that was freed. It does NOT notice a brand-new merged root added under `world_root` after `setup()`: call `refresh_world_cache()` after merging new geometry there (or run `setup()` again).
+- **Editing merged meshes directly.** `BlockMeshMerger.apply_batch_updates(root, hide_ids, scorch_map, tint_map, indices)` hides, scorches and tints in one pass and rebuilds each touched surface once. Collect `indices` once with `collect_destruct_indices(root)` when you edit the same world repeatedly. `hide_blocks()`, `scorch_blocks()` and `tint_blocks()` are the single-purpose forms of the same code.
+- **Stress Vision.** `apply_stress_overlay(true)` tints every block by its structural stress; `get_stress_map()` is the data behind it.
+
 ## Running the Zero-Dependency Test Suite
 
 ```bash
 ./tests/run_standalone_ci.sh
 ```
 
-The standalone runner boots an isolated empty Godot 4 project with zero game files and executes all 4 suites (standalone smoke, core blocks, collision merger, and mesh merger). See `tests/README.md` for details.
+The standalone runner boots an isolated empty Godot 4 project with zero game files and executes all 6 suites (standalone smoke, core blocks, collision merger, mesh merger, destruction engine, and structural FEA & dynamic chunks). See `tests/README.md` for details.

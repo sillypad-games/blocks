@@ -12,6 +12,15 @@ extends RefCounted
 ##   - Local bounded BFS structural collapse of unsupported floating fragments
 ##   - Explosive chain-reaction trigger reporting for staggered detonation
 ##   - Instant, repeatable full arena restore via reset_all()
+##
+## Keeping a blast off the frame it lands on (structural FEA + defer_fracture_waves):
+##   - begin_predictive_blast() solves a rocket's whole collapse on a worker while it
+##     flies; apply_blast({"prediction_key": k}) adopts it on impact.
+##   - With "async_fracture": true a blast with no usable prediction solves only what
+##     falls at once on this thread; its progressive waves are solved on a worker and
+##     handed back by poll_fracture_results() a few frames later, well inside the
+##     0.14 s before the first wave is due. apply_blast() then returns
+##     "fracture_waves": [] and a "pending_fracture_id".
 
 const DEFAULT_HP := 50.0
 const DEFAULT_SUPPORT_RADIUS := 28.0
@@ -38,12 +47,22 @@ var _structural_solver: BlockStructuralSolver = null
 var _stress_overlay_enabled: bool = false
 ## Cached block_id -> last uploaded Stress Vision Color for delta-only GPU updates
 var _last_stress_colors: Dictionary = {}
-## Monotonic mutation counter used to validate in-flight predictive WorkerThreadPool solves
-var _graph_version: int = 0
-## prediction_key (int) -> {task_id, version, predicted_pos, radius, damage, spec_clone, result, done}
+## Solve a cold blast's progressive waves on a worker instead of this thread
+## (config "async_fracture"; needs defer_fracture_waves and the structural solver).
+var _async_fracture: bool = false
+## prediction_key (int) -> {task_id, component_ids, versions, predicted_pos, radius,
+## damage, direct_ids, spec_clone, result}. A prediction stays usable while the building
+## components it solved still carry `versions` (BlockStructuralSolver.components_unchanged).
 var _predictions: Dictionary = {}
 var _predictive_hits: int = 0
 var _predictive_misses: int = 0
+## continuation id (int) -> {id, task_id, component_ids, versions, clone, origin,
+## started_usec, result}: cold blasts whose waves a worker is still solving.
+var _continuations: Dictionary = {}
+var _next_continuation_id: int = 1
+## Worker tasks whose answer was thrown away. WorkerThreadPool wants every task waited
+## on once, so they are kept here until they finish.
+var _abandoned_tasks: Array[int] = []
 
 ## block_id -> internal entry dictionary
 var _entries: Dictionary = {}
@@ -57,6 +76,15 @@ var _destructible_total: int = 0
 var _spatial_grid: Dictionary = {}
 ## instance_id -> snapshot dict for merged StaticBody3D collision restore
 var _collision_snapshots: Dictionary = {}
+
+## What the world under `_world_root` looked like the first time a blast needed it,
+## so a blast does not walk every node again (that walk cost more than a rocket's
+## whole mesh edit). Built on first use, dropped by setup() and refresh_world_cache().
+var _mesh_indices: Array[Dictionary] = []
+var _mesh_index_owners: Array = []  # the Node each index is the meta of
+## block_id -> the merged StaticBody3D holding its collision shapes (an Array of them
+## for the rare block whose shapes landed in two bodies).
+var _shape_bodies: Dictionary = {}
 ## Array[{node: Node3D, disabled_shapes: Array[CollisionShape3D]}] for unmerged nodes
 var _hidden_unmerged: Array[Dictionary] = []
 
@@ -70,6 +98,11 @@ var _hidden_unmerged: Array[Dictionary] = []
 ##        "max_collapse_depth": int (default 256)
 ##        "default_hp": float (default 50.0)
 ##        "anchor_checker": Callable(block: Block) -> bool
+##        "use_structural_fea": bool (default true)
+##        "defer_fracture_waves": bool (default false): the caller commits each wave
+##        "max_fracture_waves": int
+##        "async_fracture": bool (default false): solve a cold blast's waves on a
+##            worker; needs defer_fracture_waves, and poll_fracture_results() each tick
 ##   2. setup(registry: BlockRegistry, world_root: Node3D, ground_y: float = 0.0,
 ##            anchor_checker: Callable = Callable())
 func setup(
@@ -122,6 +155,9 @@ func setup(
 
 ## Apply a radial blast at `world_pos` and return a rich result Dictionary with
 ## Dictionary entries in `destroyed`, `collapsed`, and `chain_triggers`.
+## With "async_fracture" on and no usable prediction, `fracture_waves` comes back empty
+## and `pending_fracture_id` is non-zero: the waves arrive from poll_fracture_results().
+## `stress_map` is then empty too; read get_stress_map() when you need it.
 ## `opts` optional keys:
 ##   "force": float (default 20.0)
 ##   "max_collapse_depth": int (overrides config for this blast)
@@ -164,6 +200,7 @@ func apply_blast(
 		"chain_triggers": chain_dicts,
 		"immediate_islands": raw["immediate_islands"],
 		"fracture_waves": raw["fracture_waves"],
+		"pending_fracture_id": raw["pending_fracture_id"],
 		"stress_map": raw["stress_map"],
 		"total_removed": destroyed_dicts.size() + collapsed_dicts.size(),
 		"total_destroyed": _destroyed.size(),
@@ -201,6 +238,7 @@ func explode(
 		"chain_triggers": chain_dicts,
 		"immediate_islands": raw["immediate_islands"],
 		"fracture_waves": raw["fracture_waves"],
+		"pending_fracture_id": raw["pending_fracture_id"],
 		"stress_map": raw["stress_map"],
 		"total_removed": (raw["destroyed_blocks"] as Array).size() + (raw["collapsed_blocks"] as Array).size(),
 		"total_destroyed": _destroyed.size(),
@@ -258,15 +296,14 @@ func commit_fracture_wave(wave: Dictionary) -> Dictionary:
 
 	if _world_root != null and is_instance_valid(_world_root) and not committed_ids.is_empty():
 		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
-		BlockMeshMerger.apply_batch_updates(_world_root, committed_ids, {}, delta_tints)
+		BlockMeshMerger.apply_batch_updates(_world_root, committed_ids, {}, delta_tints, _world_mesh_indices())
 		_remove_merged_collision_shapes(removed_set)
 		_hide_unmerged_block_nodes(committed_blocks_objs)
-	if not committed_ids.is_empty():
-		_graph_version += 1
+	# No prediction is invalidated here: the solver took these blocks out when it solved
+	# the wave, so a clone made since then already has them gone.
 
 	if _registry != null and is_instance_valid(_registry):
-		for bid: String in committed_ids:
-			_registry.unregister(bid)
+		_registry.unregister_many(committed_ids)
 
 	var ratio := get_destruction_ratio()
 	return {
@@ -372,12 +409,17 @@ func begin_predictive_blast(
 
 	if pred_direct_ids.is_empty():
 		return false
+	# Only a blast inside tracked buildings can be checked for staleness per building.
+	var comp_ids := _structural_solver.component_ids_for_blocks(pred_direct_ids)
+	if comp_ids.is_empty():
+		return false
 
 	var local_r: float = maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS)
 	var spec_clone := _structural_solver.clone_local_subgraph(predicted_pos, local_r)
 	var max_w: int = int(opts.get("max_waves", _max_fracture_waves))
 	var state := {
-		"version": _graph_version,
+		"component_ids": comp_ids,
+		"versions": _structural_solver.get_component_versions(comp_ids),
 		"predicted_pos": predicted_pos,
 		"radius": radius,
 		"damage": damage,
@@ -401,15 +443,23 @@ func begin_predictive_blast(
 	return true
 
 
-## Wait for and clear all in-flight predictive WorkerThreadPool tasks cleanly
-## (call on reset_all / teardown so zero worker tasks outlive the scene!).
+## Stop and wait for every worker task this system started (predictions and pending
+## fracture solves), and forget their results. Call on reset_all / teardown so no worker
+## task outlives the scene.
 func cancel_all_predictions() -> void:
 	for k in _predictions.keys():
 		var st: Dictionary = _predictions[k]
-		var tid: int = int(st.get("task_id", -1))
-		if tid >= 0:
-			WorkerThreadPool.wait_for_task_completion(tid)
+		(st["spec_clone"] as BlockStructuralSolver).request_cancel()
+		_abandon_task(int(st.get("task_id", -1)))
 	_predictions.clear()
+	for k in _continuations.keys():
+		var st: Dictionary = _continuations[k]
+		(st["clone"] as BlockStructuralSolver).request_cancel()
+		_abandon_task(int(st.get("task_id", -1)))
+	_continuations.clear()
+	for tid: int in _abandoned_tasks:
+		WorkerThreadPool.wait_for_task_completion(tid)
+	_abandoned_tasks.clear()
 
 
 func get_prediction_stats() -> Dictionary:
@@ -417,20 +467,166 @@ func get_prediction_stats() -> Dictionary:
 		"hits": _predictive_hits,
 		"misses": _predictive_misses,
 		"pending": _predictions.size(),
+		"pending_fractures": _continuations.size(),
 	}
 
 
+## Cold blasts whose progressive waves a worker is still solving (async_fracture).
+func get_pending_fracture_count() -> int:
+	return _continuations.size()
+
+
+## Hand back the fracture waves of every cold blast whose worker solve finished since
+## the last call. Call it every tick when "async_fracture" is on. Each entry:
+##   "pending_fracture_id"  the id apply_blast() returned for that blast
+##   "origin"               the blast's origin
+##   "fracture_waves"       the waves, as apply_blast() returns them when it solves inline
+##   "elapsed_sec"          time since the blast; take it off each wave's delay_sec
+## Commit each wave with commit_fracture_wave() when its moment comes. A blast that
+## was overtaken by a later one on the same building never shows up here: the later
+## blast's waves cover both.
+func poll_fracture_results() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	_reap_abandoned_tasks()
+	if _continuations.is_empty():
+		return out
+	var ids: Array = _continuations.keys()
+	ids.sort()
+	for id_var in ids:
+		var st: Dictionary = _continuations[id_var]
+		var tid: int = int(st["task_id"])
+		if not WorkerThreadPool.is_task_completed(tid):
+			continue
+		WorkerThreadPool.wait_for_task_completion(tid)
+		_continuations.erase(id_var)
+		var done := _adopt_continuation(st)
+		if not done.is_empty():
+			out.append(done)
+	if not out.is_empty() and _stress_overlay_enabled and _world_root != null and is_instance_valid(_world_root):
+		var delta_map := _compute_delta_stress_colors()
+		if not delta_map.is_empty():
+			BlockMeshMerger.tint_blocks(_world_root, delta_map)
+	return out
+
+
+## poll_fracture_results(), but waits for every pending solve first. For callers that
+## need the waves now (tests, a synchronous tool); in a game loop, poll instead.
+func flush_fracture_results() -> Array[Dictionary]:
+	for k in _continuations.keys():
+		var tid: int = int((_continuations[k] as Dictionary)["task_id"])
+		while not WorkerThreadPool.is_task_completed(tid):
+			OS.delay_usec(100)
+	return poll_fracture_results()
+
+
+func _async_active() -> bool:
+	return _async_fracture and _defer_fracture_waves and _use_structural_fea and _structural_solver != null
+
+
+# Stage 1 of a cold blast on this thread, the waves on a worker.
+func _begin_async_fracture(direct_ids: Array[String], origin: Vector3, fea_opts: Dictionary) -> Dictionary:
+	var stage: Dictionary = _structural_solver.begin_removal(direct_ids, fea_opts)
+	var comp_ids: PackedInt32Array = stage["component_ids"]
+	if int(stage["removed_count"]) > 0:
+		# A solve still running for these buildings started from a graph that no longer
+		# exists. The one started below begins from the graph as it stands, so it
+		# covers that earlier cascade too.
+		_cancel_continuations_touching(comp_ids, comp_ids.is_empty())
+	stage["stress_map"] = {}
+	if bool(stage["complete"]):
+		return stage
+
+	var clone := _structural_solver.clone_local_subgraph(origin)
+	var cont_id: int = _next_continuation_id
+	_next_continuation_id += 1
+	var st := {
+		"id": cont_id,
+		"component_ids": comp_ids,
+		"versions": _structural_solver.get_component_versions(comp_ids),
+		"clone": clone,
+		"origin": origin,
+		"started_usec": Time.get_ticks_usec(),
+		"result": {},
+		"task_id": -1,
+	}
+	st["task_id"] = WorkerThreadPool.add_task(func() -> void:
+		st["result"] = clone.continue_fracture(comp_ids, fea_opts)
+	)
+	_continuations[cont_id] = st
+	stage["pending_fracture_id"] = cont_id
+	return stage
+
+
+func _adopt_continuation(st: Dictionary) -> Dictionary:
+	var comp_ids: PackedInt32Array = st["component_ids"]
+	var res: Dictionary = st["result"]
+	if _structural_solver == null or res.is_empty() or bool(res.get("cancelled", false)):
+		return {}
+	# Anything that changes these buildings cancels the solve first, so this only
+	# trips if that bookkeeping is ever wrong: better no waves than waves for a graph
+	# that is gone.
+	if not _structural_solver.components_unchanged(comp_ids, st["versions"] as PackedInt32Array):
+		return {}
+	_structural_solver.adopt_component_state(st["clone"] as BlockStructuralSolver, comp_ids)
+	_structural_solver.rehydrate_result(res)
+	return {
+		"pending_fracture_id": int(st["id"]),
+		"origin": st["origin"],
+		"fracture_waves": res["fracture_waves"],
+		"elapsed_sec": float(Time.get_ticks_usec() - int(st["started_usec"])) / 1000000.0,
+	}
+
+
+func _cancel_continuations_touching(comp_ids: PackedInt32Array, all: bool = false) -> void:
+	if _continuations.is_empty():
+		return
+	for k in _continuations.keys():
+		var st: Dictionary = _continuations[k]
+		var hit: bool = all
+		if not hit:
+			var theirs: PackedInt32Array = st["component_ids"]
+			for cid in comp_ids:
+				if theirs.has(cid):
+					hit = true
+					break
+		if hit:
+			(st["clone"] as BlockStructuralSolver).request_cancel()
+			_abandon_task(int(st["task_id"]))
+			_continuations.erase(k)
+
+
+func _abandon_task(task_id: int) -> void:
+	if task_id >= 0:
+		_abandoned_tasks.append(task_id)
+
+
+func _reap_abandoned_tasks() -> void:
+	for i in range(_abandoned_tasks.size() - 1, -1, -1):
+		var tid: int = _abandoned_tasks[i]
+		if WorkerThreadPool.is_task_completed(tid):
+			WorkerThreadPool.wait_for_task_completion(tid)
+			_abandoned_tasks.remove_at(i)
+
+
+func _prediction_is_current(st: Dictionary) -> bool:
+	return _structural_solver != null and _structural_solver.components_unchanged(
+		st["component_ids"] as PackedInt32Array, st["versions"] as PackedInt32Array)
+
+
+# A prediction whose buildings changed can never be adopted: tell its worker to stop,
+# and drop it once it has.
 func _prune_stale_predictions() -> void:
-	var to_remove: Array = []
-	for k in _predictions:
+	_reap_abandoned_tasks()
+	for k in _predictions.keys():
 		var st: Dictionary = _predictions[k]
-		if int(st.get("version", -1)) != _graph_version:
-			var tid: int = int(st.get("task_id", -1))
-			if tid >= 0 and WorkerThreadPool.is_task_completed(tid):
+		if _prediction_is_current(st):
+			continue
+		(st["spec_clone"] as BlockStructuralSolver).request_cancel()
+		var tid: int = int(st.get("task_id", -1))
+		if tid < 0 or WorkerThreadPool.is_task_completed(tid):
+			if tid >= 0:
 				WorkerThreadPool.wait_for_task_completion(tid)
-				to_remove.append(k)
-	for k in to_remove:
-		_predictions.erase(k)
+			_predictions.erase(k)
 
 
 func _try_consume_prediction(
@@ -444,32 +640,45 @@ func _try_consume_prediction(
 	var st: Dictionary = _predictions[pred_key]
 	_predictions.erase(pred_key)
 	var tid: int = int(st.get("task_id", -1))
-	if tid >= 0:
-		# If the rocket arrived right as the background thread was finishing its
-		# last millisecond, wait cleanly so we still reuse its work and free the task.
-		WorkerThreadPool.wait_for_task_completion(tid)
-	if int(st.get("version", -1)) != _graph_version:
-		_predictive_misses += 1
-		return {}
-	var pred_pos: Vector3 = st["predicted_pos"]
-	if actual_origin.distance_to(pred_pos) > max_drift:
-		_predictive_misses += 1
-		return {}
-	var pred_ids: Array = st["direct_ids"]
-	if pred_ids.size() != actual_direct_ids.size():
-		_predictive_misses += 1
-		return {}
-	var pred_set: Dictionary = {}
-	for pid: String in pred_ids:
-		pred_set[pid] = true
-	for aid: String in actual_direct_ids:
-		if not pred_set.has(aid):
-			_predictive_misses += 1
-			return {}
-	_predictive_hits += 1
 	var spec_clone: BlockStructuralSolver = st["spec_clone"] as BlockStructuralSolver
-	var spec_res: Dictionary = st["result"] as Dictionary
-	return _structural_solver.adopt_speculative_clone(spec_clone, spec_res)
+	var comp_ids: PackedInt32Array = st["component_ids"]
+
+	var usable: bool = _prediction_is_current(st)
+	if usable and actual_origin.distance_to(st["predicted_pos"] as Vector3) > max_drift:
+		usable = false
+	if usable:
+		var pred_ids: Array = st["direct_ids"]
+		if pred_ids.size() != actual_direct_ids.size():
+			usable = false
+		else:
+			var pred_set: Dictionary = {}
+			for pid: String in pred_ids:
+				pred_set[pid] = true
+			for aid: String in actual_direct_ids:
+				if not pred_set.has(aid):
+					usable = false
+					break
+	# With the async cold path there is nothing to gain by stalling this frame on a
+	# worker that has not finished: the cold path costs the frame less than the wait.
+	if usable and _async_active() and tid >= 0 and not WorkerThreadPool.is_task_completed(tid):
+		usable = false
+
+	if not usable:
+		_predictive_misses += 1
+		spec_clone.request_cancel()
+		_abandon_task(tid)
+		return {}
+
+	if tid >= 0:
+		# Inline solving (no async cold path): if the rocket arrived as the worker was
+		# finishing, wait it out; a second solve from scratch would cost the same again.
+		WorkerThreadPool.wait_for_task_completion(tid)
+	_predictive_hits += 1
+	# The prediction solved these buildings from before any solve still running for
+	# them, and to the end: its waves replace theirs.
+	_cancel_continuations_touching(comp_ids)
+	return _structural_solver.adopt_speculative_clone(
+		spec_clone, st["result"] as Dictionary, comp_ids, not _async_active())
 
 
 static func _stress_to_heatmap_color(stress: float) -> Color:
@@ -490,7 +699,6 @@ static func _stress_to_heatmap_color(stress: float) -> Color:
 ## re-register any unregistered blocks in BlockRegistry.
 func reset_all() -> void:
 	cancel_all_predictions()
-	_graph_version += 1
 	_last_stress_colors.clear()
 	# 1. Restore HP, clear destroyed set & stress overlay flag, reset FEA solver
 	for bid: String in _entries:
@@ -509,8 +717,11 @@ func reset_all() -> void:
 	# 3. Restore merged collision StaticBody3D shapes from snapshots
 	for body_id in _collision_snapshots:
 		var snap: Dictionary = _collision_snapshots[body_id]
-		var body: StaticBody3D = snap.get("body") as StaticBody3D
-		if body == null or not is_instance_valid(body):
+		var body_v: Variant = snap.get("body")
+		if typeof(body_v) != TYPE_OBJECT or not is_instance_valid(body_v):
+			continue
+		var body: StaticBody3D = body_v as StaticBody3D
+		if body == null:
 			continue
 		var rid := body.get_rid()
 		PhysicsServer3D.body_clear_shapes(rid)
@@ -599,19 +810,19 @@ func _execute_blast(
 	scorch_mult: float,
 	pred_key: int = -1
 ) -> Dictionary:
-	var empty := {
-		"destroyed_blocks": [] as Array[Block],
-		"collapsed_blocks": [] as Array[Block],
-		"collapsed_set": {},
-		"damaged_ids": [] as Array[String],
-		"scorch_map": {},
-		"chain_blocks": [] as Array[Block],
-		"immediate_islands": [] as Array[Dictionary],
-		"fracture_waves": [] as Array[Dictionary],
-		"stress_map": get_stress_map(),
-	}
 	if radius <= 0.001 or _entries.is_empty():
-		return empty
+		return {
+			"destroyed_blocks": [] as Array[Block],
+			"collapsed_blocks": [] as Array[Block],
+			"collapsed_set": {},
+			"damaged_ids": [] as Array[String],
+			"scorch_map": {},
+			"chain_blocks": [] as Array[Block],
+			"immediate_islands": [] as Array[Dictionary],
+			"fracture_waves": [] as Array[Dictionary],
+			"stress_map": get_stress_map(),
+			"pending_fracture_id": 0,
+		}
 
 	# Only snapshot merged collision bodies if setup() did not already capture them
 	if _collision_snapshots.is_empty():
@@ -660,18 +871,24 @@ func _execute_blast(
 	var immediate_islands: Array[Dictionary] = []
 	var fracture_waves: Array[Dictionary] = []
 	var stress_map: Dictionary = {}
+	var pending_fracture_id: int = 0
 
 	if _use_structural_fea and _structural_solver != null:
 		if not direct_ids.is_empty():
 			var fea := _try_consume_prediction(pred_key, origin, direct_ids)
 			if fea.is_empty():
-				fea = _structural_solver.solve_after_removal(direct_ids, {
+				var fea_opts := {
 					"max_waves": _max_fracture_waves,
 					"local_radius": maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS),
-				})
+				}
+				if _async_active():
+					fea = _begin_async_fracture(direct_ids, origin, fea_opts)
+				else:
+					fea = _structural_solver.solve_after_removal(direct_ids, fea_opts)
 			immediate_islands = fea["immediate_islands"]
 			fracture_waves = fea["fracture_waves"]
 			stress_map = fea["stress_map"]
+			pending_fracture_id = int(fea.get("pending_fracture_id", 0))
 
 			# Always commit Wave 0 immediate disconnected islands right away
 			for isl: Dictionary in immediate_islands:
@@ -697,7 +914,7 @@ func _execute_blast(
 							collapsed_set[cid] = true
 							if _entries[cid]["block"] != null:
 								collapsed_blocks.append(_entries[cid]["block"] as Block)
-		else:
+		elif not _async_active():
 			stress_map = _structural_solver.get_stress_map()
 	elif not direct_ids.is_empty() and collapse_cap > 0:
 		collapsed_blocks = _find_unsupported_blocks(direct_ids, origin, collapse_cap)
@@ -723,20 +940,16 @@ func _execute_blast(
 		if bool(_entries[bid]["explosive"]):
 			chain_blocks.append(blk)
 
-	if not all_removed_ids.is_empty():
-		_graph_version += 1
-
 	if _world_root != null and is_instance_valid(_world_root):
 		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
 		if not all_removed_ids.is_empty() or not scorch_map.is_empty() or not delta_tints.is_empty():
-			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_map, delta_tints)
+			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_map, delta_tints, _world_mesh_indices())
 		if not all_removed_ids.is_empty():
 			_remove_merged_collision_shapes(removed_set)
 			_hide_unmerged_block_nodes(all_removed_blocks)
 
 	if _registry != null and is_instance_valid(_registry):
-		for bid: String in all_removed_ids:
-			_registry.unregister(bid)
+		_registry.unregister_many(all_removed_ids)
 
 	return {
 		"destroyed_blocks": direct_destroyed,
@@ -748,6 +961,7 @@ func _execute_blast(
 		"immediate_islands": immediate_islands,
 		"fracture_waves": fracture_waves,
 		"stress_map": stress_map,
+		"pending_fracture_id": pending_fracture_id,
 	}
 
 
@@ -863,7 +1077,8 @@ func _is_block_anchored(block_id: String) -> bool:
 func _clear_state() -> void:
 	cancel_all_predictions()
 	_last_stress_colors.clear()
-	_graph_version = 0
+	_async_fracture = false
+	_next_continuation_id = 1
 	_predictive_hits = 0
 	_predictive_misses = 0
 	_world_root = null
@@ -886,6 +1101,7 @@ func _clear_state() -> void:
 	_spatial_grid.clear()
 	_collision_snapshots.clear()
 	_hidden_unmerged.clear()
+	_drop_world_cache()
 
 
 func _apply_config(cfg: Dictionary) -> void:
@@ -910,6 +1126,8 @@ func _apply_config(cfg: Dictionary) -> void:
 		_defer_fracture_waves = bool(cfg["defer_fracture_waves"])
 	if cfg.has("max_fracture_waves"):
 		_max_fracture_waves = maxi(int(cfg["max_fracture_waves"]), 1)
+	if cfg.has("async_fracture"):
+		_async_fracture = bool(cfg["async_fracture"])
 
 
 func _index_block(block: Block) -> void:
@@ -1112,6 +1330,7 @@ func _snapshot_merged_bodies() -> void:
 				var body := n as StaticBody3D
 				var rid := body.get_rid()
 				var ids: PackedStringArray = body.get_meta(BlockCollisionMerger.META_SHAPE_IDS, PackedStringArray()).duplicate()
+				_map_shape_bodies(body, ids)
 				var held: Array = body.get_meta("_held_shapes", []).duplicate()
 				var xforms: Array[Transform3D] = []
 				var shape_count := PhysicsServer3D.body_get_shape_count(rid)
@@ -1139,13 +1358,120 @@ func _snapshot_merged_bodies() -> void:
 func _remove_merged_collision_shapes(removed_set: Dictionary) -> void:
 	if removed_set.is_empty() or _world_root == null or not is_instance_valid(_world_root):
 		return
+	if _collision_snapshots.is_empty():
+		# Nothing was merged when setup() looked. Look again, as the blast path does.
+		_snapshot_merged_bodies()
+		if _collision_snapshots.is_empty():
+			return
+	# Hand each merged body only the ids that live in it. A body that has gone away
+	# means the world was rebuilt under us: look again, once.
+	var per_body: Dictionary = {}  # instance id -> [body, ids set]
+	var stale := false
+	for bid in removed_set:
+		var where: Variant = _shape_bodies.get(bid)
+		# typeof, not `== null` or `is`: a freed body must read as stale, not as absent.
+		var kind: int = typeof(where)
+		if kind == TYPE_NIL:
+			continue
+		if kind == TYPE_ARRAY:
+			for b in (where as Array):
+				if not _file_shape_removal(b, bid, per_body):
+					stale = true
+		elif not _file_shape_removal(where, bid, per_body):
+			stale = true
+	if stale:
+		_collision_fallback_walk(removed_set)
+		return
+	for iid in per_body:
+		var item: Array = per_body[iid]
+		BlockCollisionMerger.remove_shapes_of(item[0] as StaticBody3D, item[1] as Dictionary)
+
+
+## File `bid` under its body in `per_body`. False when the body is gone.
+func _file_shape_removal(body_v: Variant, bid: Variant, per_body: Dictionary) -> bool:
+	if typeof(body_v) != TYPE_OBJECT or not is_instance_valid(body_v):
+		return false
+	var iid: int = (body_v as Object).get_instance_id()
+	var item = per_body.get(iid)
+	if item == null:
+		item = [body_v, {}]
+		per_body[iid] = item
+	((item as Array)[1] as Dictionary)[bid] = true
+	return true
+
+
+## The original, slow way: walk every node for merged bodies. Used when a cached body
+## turned out to be freed, and it rebuilds the id -> body map from what it finds.
+func _collision_fallback_walk(removed_set: Dictionary) -> void:
+	_shape_bodies.clear()
 	var stack: Array[Node] = [_world_root]
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
 		if n is StaticBody3D and n.has_meta(BlockCollisionMerger.META_MERGED):
-			BlockCollisionMerger.remove_shapes_of(n as StaticBody3D, removed_set)
+			var body := n as StaticBody3D
+			BlockCollisionMerger.remove_shapes_of(body, removed_set)
+			_map_shape_bodies(body, body.get_meta(BlockCollisionMerger.META_SHAPE_IDS, PackedStringArray()))
 		for child in n.get_children():
 			stack.append(child)
+
+
+func _map_shape_bodies(body: StaticBody3D, ids: PackedStringArray) -> void:
+	for sid: String in ids:
+		var cur: Variant = _shape_bodies.get(sid)
+		var kind: int = typeof(cur)
+		if kind == TYPE_ARRAY:
+			if not (cur as Array).has(body):
+				(cur as Array).append(body)
+		elif kind != TYPE_OBJECT or not is_instance_valid(cur):
+			_shape_bodies[sid] = body
+		elif not is_same(cur, body):
+			_shape_bodies[sid] = [cur, body]
+
+
+## The destruct indices of every merged mesh under the world root, collected once.
+## Re-collected when an owner has been freed or handed a different index.
+func _world_mesh_indices() -> Array[Dictionary]:
+	if _world_root == null or not is_instance_valid(_world_root):
+		return []
+	var good: bool = not _mesh_indices.is_empty()
+	if good:
+		for i in range(_mesh_index_owners.size()):
+			var owner_v: Variant = _mesh_index_owners[i]
+			if typeof(owner_v) != TYPE_OBJECT or not is_instance_valid(owner_v) \
+					or not is_same((owner_v as Node).get_meta(BlockMeshMerger.META_DESTRUCT_INDEX, null), _mesh_indices[i]):
+				good = false
+				break
+	if not good:
+		_mesh_indices.clear()
+		_mesh_index_owners.clear()
+		var stack: Array[Node] = [_world_root]
+		while not stack.is_empty():
+			var n: Node = stack.pop_back()
+			if n.has_meta(BlockMeshMerger.META_DESTRUCT_INDEX):
+				var idx = n.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)
+				if idx is Dictionary:
+					_mesh_indices.append(idx as Dictionary)
+					_mesh_index_owners.append(n)
+			for child in n.get_children():
+				stack.append(child)
+	return _mesh_indices
+
+
+func _drop_world_cache() -> void:
+	_mesh_indices.clear()
+	_mesh_index_owners.clear()
+	_shape_bodies.clear()
+
+
+## Look at the world under the root again. Call it after merging NEW geometry there
+## once setup() has run: a merged mesh root or collision body added later is otherwise
+## not found, so its blocks would not hide or lose their collision. setup() does this
+## itself, and a merged mesh or body that is FREED is noticed without it.
+## A body it has not seen is snapshotted as it is now, which is what reset_all() puts back.
+func refresh_world_cache() -> void:
+	_mesh_indices.clear()
+	_mesh_index_owners.clear()
+	_snapshot_merged_bodies()
 
 
 func _hide_unmerged_block_nodes(blocks: Array[Block]) -> void:

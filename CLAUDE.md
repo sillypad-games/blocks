@@ -13,15 +13,28 @@ Standalone, zero-dependency Godot 4.6+ declarative world-building library.
    - Box primitives use explicit `subdivide_width/height/depth = 0`; round shapes use explicit `24x12` tessellation.
    - `BlockMeshMerger` skips blocks tagged `"no_merge"`; `BlockCollisionMerger` skips blocks tagged `"no_collision_merge"`, tracks container paths via `META_SHAPE_CONTAINERS` (`container_path_at()`), only resolves placement IDs from `assembly_placement_id` / `cc_assembly_placement_id` (never runtime `world_node_id`), and protects `cc_behavior_host` subtrees from empty-root pruning.
 
+## Destruction (`BlockDestructionSystem` + `BlockStructuralSolver`)
+
+What the code does not say on its face:
+
+- **The solver is dense arrays, and one solver is cloned to worker threads.** A clone shares every packed array until it writes (`_take_clone_arrays`). Never hand a worker the live solver; never read a clone a worker still owns. `cancel_all_predictions()` is the only place that waits for every task.
+- **A solve is split in two.** `begin_removal()` (main thread: the removal and what falls at once) and `continue_fracture()` (the waves, on a clone). `adopt_component_state()` copies a finished clone's state back for the buildings it solved and nothing else, so two buildings can be solved at once. `solve_after_removal()` is both halves in one call and must keep giving the same answer: `game/dev/diagnostics/on_blast_profile.gd --golden` in FrogMog records the answer, `tools/content/on_blast/checks/golden_diff.py` compares two of them.
+- **Versions are per building component** (`get_component_versions`, `components_unchanged`). A prediction or a pending solve is thrown away only when ITS building changed. Do not add a global "graph version" back.
+- **A later blast on a building supersedes that building's pending solve.** The async path therefore gives one combined cascade where the inline path gives two in a row. That difference is intended and tested (`_test_async_fracture_waves`).
+- **Sorting is by packed int64 key** (Y bucket, cantilever distance, node index) with the engine's `sort()`. Keep the key under 63 bits: `>>` sign-extends.
+- **The destruction system caches the world lookup** (`_world_mesh_indices`, `_shape_bodies`). It revalidates owners on every use and falls back to a tree walk when a body was freed; a NEW merged root needs `refresh_world_cache()`.
+- **`BlockMeshMerger._apply_batch` is the one mesh-edit implementation.** It reads a surface's arrays into locals once per buffer. A packed array read out of a Dictionary per block copies the whole chunk per block; do not reintroduce that.
+
 ## Directory Layout
 
 - `core/`: `Block` resource, `BlockCategories`, `BlockValidator`
 - `config/`: `BlockLayers` (game-agnostic collision layer registry)
 - `io/`: `BlockFile` (JSON <-> `Block` + assembly expansion + `overrides` + `extra_children` + `deleted_children`)
 - `building/`: `BlockBuilder`, `BlockVisuals`, `BlockMaterials`, `BlockMeshMerger`, `BlockCollisionMerger`, `BlockShapeGen`
-- `registry/`: `BlockRegistry` (spatial hash grid + category buckets + O(N) clear)
-- `runtime/`: `BlockBehavior`, `BlockBehaviorRegistry`, `BlockBehaviorRuntime`
-- `tests/`: Standalone zero-dep CI runner (`run_standalone_ci.sh`), core/mesh-merger/collision-merger suites
+- `building/` also holds `BlockVoxelSlicer` (cuts a big destructible block into bricks)
+- `registry/`: `BlockRegistry` (spatial hash grid + category buckets + O(N) clear + `unregister_many`)
+- `runtime/`: `BlockBehavior`, `BlockBehaviorRegistry`, `BlockBehaviorRuntime`; destruction: `BlockDestructionSystem`, `BlockStructuralSolver`, `BlockDynamicChunk`
+- `tests/`: Standalone zero-dep CI runner (`run_standalone_ci.sh`): smoke, core, collision merger, mesh merger, destruction engine, structural FEA
 
 ## Running Tests
 

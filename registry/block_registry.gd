@@ -104,6 +104,77 @@ func unregister(block_id: String) -> void:
 	block_removed.emit(block)
 
 
+## Below this many ids unregister_many() just calls unregister() on each: one native
+## Array.erase per block beats a scripted pass over the whole bucket for a handful.
+const BULK_UNREGISTER_MIN := 16
+
+
+## Unregister many blocks at once: an explosion's worth, a zone unload. Returns how
+## many were registered.
+##
+## The end state is the one calling unregister() on each id in order leaves, bucket
+## order included. What differs is the cost: unregister() searches the block's category
+## bucket and grid cell from the front every time (271 blocks out of 1800 took 5.4 ms),
+## where this compacts each touched bucket once. `block_removed` fires for every block,
+## in order, AFTER all of them are out, so a listener never sees a half-removed batch.
+func unregister_many(block_ids: Array) -> int:
+	if block_ids.size() < BULK_UNREGISTER_MIN:
+		var n := 0
+		for id_v in block_ids:
+			var bid := str(id_v)
+			if _blocks.has(bid):
+				unregister(bid)
+				n += 1
+		return n
+
+	var now := int(Time.get_unix_time_from_system())
+	var gone: Dictionary = {}  # Block -> true
+	var removed: Array[Block] = []
+	var cats: Dictionary = {}
+	var cells: Dictionary = {}
+	for id_v in block_ids:
+		var block_id := str(id_v)
+		var block: Block = _blocks.get(block_id)
+		if block == null:
+			continue
+		block.active = false
+		block.destroyed_at = now
+		if block.has_parent() and _blocks.has(block.parent_id):
+			(_blocks[block.parent_id] as Block).remove_child_link(block_id)
+		cats[block.category] = true
+		cells[_grid_key(block.position)] = true
+		gone[block] = true
+		removed.append(block)
+		_blocks.erase(block_id)
+
+	for cat in cats:
+		if _by_category.has(cat):
+			_compact_without(_by_category[cat] as Array, gone)
+	for key in cells:
+		if _grid.has(key):
+			var cell: Array = _grid[key]
+			_compact_without(cell, gone)
+			if cell.is_empty():
+				_grid.erase(key)
+
+	for block: Block in removed:
+		block_removed.emit(block)
+	return removed.size()
+
+
+## Drop every element of `arr` that is a key of `gone`, keeping the rest in order.
+static func _compact_without(arr: Array, gone: Dictionary) -> void:
+	var w := 0
+	for r in range(arr.size()):
+		var b = arr[r]
+		if gone.has(b):
+			continue
+		if w != r:
+			arr[w] = b
+		w += 1
+	arr.resize(w)
+
+
 ## Update a block's position (re-indexes spatially).
 func update_position(block_id: String, new_pos: Vector3) -> void:
 	if not _blocks.has(block_id):

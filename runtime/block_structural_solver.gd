@@ -11,6 +11,13 @@ extends RefCounted
 ## PackedArrays read-only and duplicates only mutable state via C++ memcpy (<0.1 ms)
 ## so WorkerThreadPool can pre-solve rocket impacts off the main thread while rockets fly.
 ##
+## A solve can also be split in two so the main thread only pays for what it must show
+## this frame: `begin_removal()` takes the blocks out and finds what falls at once, then
+## `continue_fracture()` runs the progressive waves on a clone in a worker and
+## `adopt_component_state()` brings the answer back. Each building component carries a
+## version (`get_component_versions`), so work done ahead of time for one building stays
+## valid while a different building changes.
+##
 ## Zero game dependencies — operates purely on generic block entry dictionaries.
 
 const JOINT_TOLERANCE := 0.22
@@ -117,6 +124,9 @@ var _n_anchor: PackedByteArray = PackedByteArray()
 var _n_ground_bearing: PackedByteArray = PackedByteArray()
 var _n_comp_id: PackedInt32Array = PackedInt32Array()
 var _n_adj: Array[PackedInt32Array] = []
+# Static half of the load-flow sort key: (quarter-metre Y bucket << 47) | node index.
+# The cantilever distance of the moment is OR-ed into bits 20..46 each solve.
+var _n_sort_base: PackedInt64Array = PackedInt64Array()
 
 # Dense immutable joint properties
 var _j_a: PackedInt32Array = PackedInt32Array()
@@ -153,6 +163,23 @@ var _spatial_grid: Dictionary = {}
 # Whether this instance is a worker clone (skips Block Object refs in island dicts)
 var _is_worker_clone: bool = false
 
+# Bumped per building component whenever its alive / joint state changes. A solve done
+# ahead of time on a clone is only adopted while its components still carry the
+# versions they had when the clone was taken.
+var _comp_version: PackedInt32Array = PackedInt32Array()
+# Bumped on EVERY state change, whichever component. A clone records the value it was
+# taken at; if it still matches, nothing at all moved and its arrays are taken whole.
+var _state_serial: int = 0
+var _clone_serial: int = -1
+# Set from the main thread to make a worker's continue_fracture() stop between waves.
+var _cancel_requested: bool = false
+
+# Sort key layout (63 bits, always positive): Y bucket 16 | cantilever 27 | node index 20.
+const _SORT_IDX_BITS := 20
+const _SORT_IDX_MASK := 0xFFFFF
+const _SORT_CD_MAX := 0x7FFFFFF
+const _SORT_Y_SHIFT := 47
+
 
 ## Build the structural contact graph and calibrate resting dead-load equilibrium.
 func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) -> void:
@@ -188,6 +215,7 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 	_n_anchor.resize(_node_count)
 	_n_ground_bearing.resize(_node_count)
 	_n_comp_id.resize(_node_count)
+	_n_sort_base.resize(_node_count)
 	_n_alive.resize(_node_count)
 	_n_stress.resize(_node_count)
 	_n_cd.resize(_node_count)
@@ -255,25 +283,12 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 
 
 ## Solve structural redistribution and progressive fracture after `removed_ids`
-## are destroyed by a blast or external event.
+## are destroyed by a blast or external event. Everything in one call, on this thread.
 func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
 	var max_waves: int = maxi(int(opts.get("max_waves", _max_waves)), 0)
 	var local_radius: float = maxf(float(opts.get("local_radius", _local_radius)), 4.0)
 
-	var newly_removed: PackedInt32Array = PackedInt32Array()
-	for id_var in removed_ids:
-		var bid := str(id_var)
-		if not _id_to_idx.has(bid):
-			continue
-		var idx: int = int(_id_to_idx[bid])
-		if _n_alive[idx] == 0:
-			continue
-		_n_alive[idx] = 0
-		_n_stress[idx] = 0.0
-		_n_load[idx] = 0.0
-		_sever_node_joints(idx)
-		newly_removed.append(idx)
-
+	var newly_removed := _apply_removal(removed_ids)
 	if newly_removed.is_empty():
 		return {
 			"immediate_islands": [] as Array[Dictionary],
@@ -287,35 +302,210 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 	scope_mask.resize(_node_count)
 	var scope_list := _collect_affected_building_scope(newly_removed, local_radius, scope_mask)
 
-	var immediate_islands: Array[Dictionary] = []
-	var fracture_waves: Array[Dictionary] = []
 	var all_detached_ids: Array[String] = []
-
 	# Wave 0: Immediate disconnected islands (zero non-glass path to any base)
-	var wave0_comps := _find_disconnected_components_dense(scope_list, scope_mask)
-	for comp_indices: PackedInt32Array in wave0_comps:
+	var no_joints: Array[Dictionary] = []
+	var immediate_islands := _detach_unsupported(scope_list, scope_mask, no_joints, all_detached_ids)
+	# Waves 1 .. max_waves: Iterative progressive fracture
+	var fracture_waves := _solve_fracture_waves(scope_list, scope_mask, max_waves, all_detached_ids)
+
+	return {
+		"immediate_islands": immediate_islands,
+		"fracture_waves": fracture_waves,
+		"all_detached_ids": all_detached_ids,
+		"stress_map": {} if _is_worker_clone else get_stress_map(),
+	}
+
+
+## Stage 1 of a split solve, for the thread that must show the blast this frame: take
+## `removed_ids` out and find what is disconnected at once (wave 0). The progressive
+## waves are NOT solved here.
+##
+## Returns `immediate_islands`, `all_detached_ids`, `fracture_waves` (empty unless
+## `complete`), `component_ids` (the building components the removal touched),
+## `removed_count` and `complete`. When `complete` is false, clone this solver and run
+## `continue_fracture(component_ids)` on the clone (a worker thread is the point), then
+## `adopt_component_state()`. `complete` is true when there was nothing to remove, when
+## `max_waves` is 0, or when the removed blocks belong to no tracked building: that last
+## case falls back to a radius scope and is solved here in full.
+func begin_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
+	var max_waves: int = maxi(int(opts.get("max_waves", _max_waves)), 0)
+	var local_radius: float = maxf(float(opts.get("local_radius", _local_radius)), 4.0)
+	var out := {
+		"immediate_islands": [] as Array[Dictionary],
+		"fracture_waves": [] as Array[Dictionary],
+		"all_detached_ids": [] as Array[String],
+		"component_ids": PackedInt32Array(),
+		"removed_count": 0,
+		"complete": true,
+	}
+	var newly_removed := _apply_removal(removed_ids)
+	if newly_removed.is_empty():
+		return out
+	out["removed_count"] = newly_removed.size()
+
+	var scope_mask := PackedByteArray()
+	scope_mask.resize(_node_count)
+	var scope_list := _collect_affected_building_scope(newly_removed, local_radius, scope_mask)
+	var all_detached_ids: Array[String] = []
+	var no_joints: Array[Dictionary] = []
+	out["immediate_islands"] = _detach_unsupported(scope_list, scope_mask, no_joints, all_detached_ids)
+
+	var comp_ids := _component_ids_of(newly_removed)
+	out["component_ids"] = comp_ids
+	if comp_ids.is_empty() or max_waves <= 0:
+		out["fracture_waves"] = _solve_fracture_waves(scope_list, scope_mask, max_waves, all_detached_ids)
+	else:
+		out["complete"] = false
+	out["all_detached_ids"] = all_detached_ids
+	return out
+
+
+## Stage 2 of a split solve: the progressive fracture waves for `component_ids`, from
+## whatever state this solver is in. Meant to run on a clone taken right after
+## `begin_removal()`, where it produces exactly the waves `solve_after_removal()` would
+## have. Returns `fracture_waves`, `all_detached_ids` and `cancelled`.
+func continue_fracture(component_ids: PackedInt32Array, opts: Dictionary = {}) -> Dictionary:
+	var max_waves: int = maxi(int(opts.get("max_waves", _max_waves)), 0)
+	var scope_mask := PackedByteArray()
+	scope_mask.resize(_node_count)
+	var scope_list := _scope_of_components(component_ids, scope_mask)
+	var all_detached_ids: Array[String] = []
+	var fracture_waves := _solve_fracture_waves(scope_list, scope_mask, max_waves, all_detached_ids)
+	return {
+		"fracture_waves": fracture_waves,
+		"all_detached_ids": all_detached_ids,
+		"cancelled": _cancel_requested,
+	}
+
+
+## Ask a continue_fracture() / solve_after_removal() running on another thread to stop
+## at its next wave. Its result is then partial and must be thrown away.
+func request_cancel() -> void:
+	_cancel_requested = true
+
+
+## The building components `block_ids` belong to (unknown and static blocks have none).
+func component_ids_for_blocks(block_ids: Array) -> PackedInt32Array:
+	var indices := PackedInt32Array()
+	for id_var in block_ids:
+		var bid := str(id_var)
+		if _id_to_idx.has(bid):
+			indices.append(int(_id_to_idx[bid]))
+	return _component_ids_of(indices)
+
+
+## The current version of each of `component_ids`, to compare later with
+## `components_unchanged()`.
+func get_component_versions(component_ids: PackedInt32Array) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	out.resize(component_ids.size())
+	for i in range(component_ids.size()):
+		var cid := component_ids[i]
+		out[i] = _comp_version[cid] if (cid >= 0 and cid < _comp_version.size()) else -1
+	return out
+
+
+## True while none of `component_ids` has changed since `versions` was read.
+func components_unchanged(component_ids: PackedInt32Array, versions: PackedInt32Array) -> bool:
+	if component_ids.size() != versions.size():
+		return false
+	for i in range(component_ids.size()):
+		var cid := component_ids[i]
+		if cid < 0 or cid >= _comp_version.size() or _comp_version[cid] != versions[i]:
+			return false
+	return true
+
+
+func get_component_count() -> int:
+	return _comp_members.size()
+
+
+func _apply_removal(removed_ids: Array) -> PackedInt32Array:
+	var newly_removed: PackedInt32Array = PackedInt32Array()
+	for id_var in removed_ids:
+		var bid := str(id_var)
+		if not _id_to_idx.has(bid):
+			continue
+		var idx: int = int(_id_to_idx[bid])
+		if _n_alive[idx] == 0:
+			continue
+		_n_alive[idx] = 0
+		_n_stress[idx] = 0.0
+		_n_load[idx] = 0.0
+		_sever_node_joints(idx)
+		newly_removed.append(idx)
+	if not newly_removed.is_empty():
+		var comp_ids := _component_ids_of(newly_removed)
+		if comp_ids.is_empty():
+			# No tracked building: the solve falls back to a radius scope that can reach
+			# into any component nearby, so every component counts as changed.
+			_touch_all_components()
+		else:
+			_touch_components(comp_ids)
+	return newly_removed
+
+
+func _touch_components(component_ids: PackedInt32Array) -> void:
+	_state_serial += 1
+	for cid in component_ids:
+		if cid >= 0 and cid < _comp_version.size():
+			_comp_version[cid] += 1
+
+
+func _touch_all_components() -> void:
+	_state_serial += 1
+	for cid in range(_comp_version.size()):
+		_comp_version[cid] += 1
+
+
+# Find everything in scope that lost its path to a base, cut it into chunk-sized
+# islands, and take those blocks out of the graph. `snapped_joints` are the joints that
+# just broke (they place each island's pivot); empty for wave 0.
+func _detach_unsupported(
+	scope_list: PackedInt32Array,
+	scope_mask: PackedByteArray,
+	snapped_joints: Array[Dictionary],
+	all_detached_ids: Array[String]
+) -> Array[Dictionary]:
+	var islands: Array[Dictionary] = []
+	var comps := _find_disconnected_components_dense(scope_list, scope_mask)
+	for comp_indices: PackedInt32Array in comps:
 		var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
 		for chunk_indices: PackedInt32Array in sub_chunks:
-			var island := _build_island_dict_dense(chunk_indices, [])
-			immediate_islands.append(island)
+			islands.append(_build_island_dict_dense(chunk_indices, snapped_joints))
 			for ci in chunk_indices:
 				all_detached_ids.append(_idx_to_id[ci])
 				_n_alive[ci] = 0
 				_n_stress[ci] = 0.0
 				scope_mask[ci] = 0
 				_sever_node_joints(ci)
+	return islands
 
-	# Waves 1 .. max_waves: Iterative progressive fracture
+
+func _solve_fracture_waves(
+	scope_list: PackedInt32Array,
+	scope_mask: PackedByteArray,
+	max_waves: int,
+	all_detached_ids: Array[String]
+) -> Array[Dictionary]:
+	var fracture_waves: Array[Dictionary] = []
 	var joint_seen := PackedInt32Array()
 	joint_seen.resize(_joint_count)
 	var stamp := 0
+	# True while _n_stress / _j_stress describe exactly the graph as it stands.
+	var stress_current := false
 
 	for wave_idx in range(1, max_waves + 1):
+		if _cancel_requested:
+			return fracture_waves
 		var alive_sub := _alive_in_scope(scope_list, scope_mask)
 		if alive_sub.is_empty():
+			stress_current = true
 			break
 
 		_compute_stress_dense(alive_sub, scope_mask, true)
+		stress_current = true
 
 		# Collect overloaded intact joints touching alive nodes in scope
 		stamp += 1
@@ -356,19 +546,8 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 				})
 			if overturn_snapped.is_empty():
 				break
-			var ov_islands: Array[Dictionary] = []
-			var ov_comps := _find_disconnected_components_dense(scope_list, scope_mask)
-			for comp_indices: PackedInt32Array in ov_comps:
-				var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
-				for chunk_indices: PackedInt32Array in sub_chunks:
-					var island := _build_island_dict_dense(chunk_indices, overturn_snapped)
-					ov_islands.append(island)
-					for ci in chunk_indices:
-						all_detached_ids.append(_idx_to_id[ci])
-						_n_alive[ci] = 0
-						_n_stress[ci] = 0.0
-						scope_mask[ci] = 0
-						_sever_node_joints(ci)
+			stress_current = false
+			var ov_islands := _detach_unsupported(scope_list, scope_mask, overturn_snapped, all_detached_ids)
 			fracture_waves.append({
 				"wave_index": wave_idx,
 				"delay_sec": _wave_delay_step * float(wave_idx),
@@ -401,20 +580,8 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 		if snapped_joints.is_empty():
 			break
 
-		var detached_islands: Array[Dictionary] = []
-		var comps := _find_disconnected_components_dense(scope_list, scope_mask)
-		for comp_indices: PackedInt32Array in comps:
-			var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
-			for chunk_indices: PackedInt32Array in sub_chunks:
-				var island := _build_island_dict_dense(chunk_indices, snapped_joints)
-				detached_islands.append(island)
-				for ci in chunk_indices:
-					all_detached_ids.append(_idx_to_id[ci])
-					_n_alive[ci] = 0
-					_n_stress[ci] = 0.0
-					scope_mask[ci] = 0
-					_sever_node_joints(ci)
-
+		stress_current = false
+		var detached_islands := _detach_unsupported(scope_list, scope_mask, snapped_joints, all_detached_ids)
 		fracture_waves.append({
 			"wave_index": wave_idx,
 			"delay_sec": _wave_delay_step * float(wave_idx),
@@ -422,17 +589,14 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 			"detached_islands": detached_islands,
 		})
 
-	# Final stress pass on surviving intact blocks for live Stress Vision
-	var final_alive := _alive_in_scope(scope_list, scope_mask)
-	if not final_alive.is_empty():
-		_compute_stress_dense(final_alive, scope_mask, true)
+	# Final stress pass on surviving intact blocks for live Stress Vision. Skipped when
+	# the last wave computed stress and then broke nothing: it would redo that same solve.
+	if not stress_current and not _cancel_requested:
+		var final_alive := _alive_in_scope(scope_list, scope_mask)
+		if not final_alive.is_empty():
+			_compute_stress_dense(final_alive, scope_mask, true)
 
-	return {
-		"immediate_islands": immediate_islands,
-		"fracture_waves": fracture_waves,
-		"all_detached_ids": all_detached_ids,
-		"stress_map": {} if _is_worker_clone else get_stress_map(),
-	}
+	return fracture_waves
 
 
 ## Return live stress map for all alive destructible blocks (`block_id -> float [0.0..2.0]`).
@@ -490,6 +654,7 @@ func validate_equilibrium() -> Dictionary:
 ## Restore all nodes to alive, restore all joints to intact, and recompute
 ## resting calibrated stress cleanly (O(N), zero graph rebuild).
 func reset_all() -> void:
+	_touch_all_components()
 	_n_alive.fill(1)
 	_n_stress.fill(0.0)
 	_n_load.fill(0.0)
@@ -600,9 +765,14 @@ func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIU
 	clone._j_mx = _j_mx
 	clone._j_my = _j_my
 	clone._j_mz = _j_mz
+	clone._n_sort_base = _n_sort_base
 	clone._comp_members = _comp_members
 	clone._comp_init_supports = _comp_init_supports
 	clone._spatial_grid = _spatial_grid
+	# The clone bumps its own copy; what it was cloned at is what adoption checks.
+	clone._comp_version = _comp_version.duplicate()
+	clone._state_serial = _state_serial
+	clone._clone_serial = _state_serial
 
 	# Mutable state duplicated via C++ memcpy (~0.02 ms total!)
 	clone._n_alive = _n_alive.duplicate()
@@ -618,8 +788,75 @@ func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIU
 	return clone
 
 
-## Adopt pre-solved worker clone mutable state onto the main-thread solver (<0.05 ms!).
-func adopt_speculative_clone(spec_clone: BlockStructuralSolver, spec_result: Dictionary) -> Dictionary:
+## Adopt a pre-solved worker clone onto the main-thread solver and hand back its result
+## with main-thread `block` references re-attached.
+##
+## With `component_ids` (what the clone's solve touched), only those components are
+## taken, so anything that changed elsewhere since the clone was made is kept. Without
+## them the clone's state replaces this solver's whole (only right if nothing at all
+## changed in between). `with_stress_map = false` leaves `stress_map` empty for callers
+## that read stress through `get_stress_map()` when they need it (it is a 1 ms build).
+func adopt_speculative_clone(
+	spec_clone: BlockStructuralSolver,
+	spec_result: Dictionary,
+	component_ids: PackedInt32Array = PackedInt32Array(),
+	with_stress_map: bool = true
+) -> Dictionary:
+	if component_ids.is_empty():
+		_take_clone_arrays(spec_clone)
+		_touch_all_components()
+	else:
+		adopt_component_state(spec_clone, component_ids)
+	rehydrate_result(spec_result)
+	spec_result["stress_map"] = get_stress_map() if with_stress_map else {}
+	return spec_result
+
+
+## Bring a clone's solved state for `component_ids` onto this solver and mark those
+## components changed. The caller checks first, with `components_unchanged()`, that
+## they still are what the clone started from.
+func adopt_component_state(spec_clone: BlockStructuralSolver, component_ids: PackedInt32Array) -> void:
+	if spec_clone._clone_serial == _state_serial:
+		# Nothing here moved since the clone was taken: its arrays ARE the new state.
+		_take_clone_arrays(spec_clone)
+	else:
+		for cid in component_ids:
+			if cid < 0 or cid >= _comp_members.size():
+				continue
+			for ni in _comp_members[cid]:
+				# Static anchors are shared between buildings and carry no solved state.
+				if _n_static[ni] == 1:
+					continue
+				_n_alive[ni] = spec_clone._n_alive[ni]
+				_n_stress[ni] = spec_clone._n_stress[ni]
+				_n_cd[ni] = spec_clone._n_cd[ni]
+				_n_load[ni] = spec_clone._n_load[ni]
+				_n_moment[ni] = spec_clone._n_moment[ni]
+				for jid in _n_adj[ni]:
+					# Each joint once: from its `a` end, or from `b` when `a` is static.
+					var ja := _j_a[jid]
+					if ja != ni and _n_static[ja] == 0:
+						continue
+					_j_intact[jid] = spec_clone._j_intact[jid]
+					_j_tension[jid] = spec_clone._j_tension[jid]
+					_j_stress[jid] = spec_clone._j_stress[jid]
+					_j_load[jid] = spec_clone._j_load[jid]
+					_j_moment[jid] = spec_clone._j_moment[jid]
+	_touch_components(component_ids)
+
+
+## Re-attach main-thread `block` references inside the islands of a worker result
+## (a worker clone leaves them null: Block objects stay on the main thread).
+func rehydrate_result(result: Dictionary) -> void:
+	for isl_var in result.get("immediate_islands", []):
+		_rehydrate_island_blocks(isl_var as Dictionary)
+	for w_var in result.get("fracture_waves", []):
+		var w: Dictionary = w_var as Dictionary
+		for isl_var in w.get("detached_islands", []):
+			_rehydrate_island_blocks(isl_var as Dictionary)
+
+
+func _take_clone_arrays(spec_clone: BlockStructuralSolver) -> void:
 	_n_alive = spec_clone._n_alive
 	_n_stress = spec_clone._n_stress
 	_n_cd = spec_clone._n_cd
@@ -630,17 +867,6 @@ func adopt_speculative_clone(spec_clone: BlockStructuralSolver, spec_result: Dic
 	_j_stress = spec_clone._j_stress
 	_j_load = spec_clone._j_load
 	_j_moment = spec_clone._j_moment
-
-	# Re-attach main-thread `block` references inside detached islands
-	for isl_var in spec_result.get("immediate_islands", []):
-		_rehydrate_island_blocks(isl_var as Dictionary)
-	for w_var in spec_result.get("fracture_waves", []):
-		var w: Dictionary = w_var as Dictionary
-		for isl_var in w.get("detached_islands", []):
-			_rehydrate_island_blocks(isl_var as Dictionary)
-
-	spec_result["stress_map"] = get_stress_map()
-	return spec_result
 
 
 func _rehydrate_island_blocks(island: Dictionary) -> void:
@@ -666,6 +892,10 @@ func _clear() -> void:
 	_n_adj.clear()
 	_comp_members.clear()
 	_comp_init_supports.clear()
+	_comp_version.clear()
+	_state_serial = 0
+	_clone_serial = -1
+	_cancel_requested = false
 	_spatial_grid.clear()
 
 
@@ -715,6 +945,8 @@ func _init_node(idx: int, bid: String, raw: Dictionary) -> void:
 	_n_anchor[idx] = 1 if is_base else 0
 	_n_ground_bearing[idx] = 0
 	_n_comp_id[idx] = -1
+	# Read Y back from the float32 array so the bucket matches what the solver compares.
+	_n_sort_base[idx] = (clampi(int(roundf(_n_y[idx] * 4.0)) + 32768, 0, 65535) << _SORT_Y_SHIFT) | idx
 	_n_alive[idx] = 1
 	_n_stress[idx] = 0.0
 	_n_cd[idx] = 0.0
@@ -901,6 +1133,9 @@ func _index_initial_buildings() -> void:
 		_comp_members.append(PackedInt32Array(members))
 		_comp_init_supports.append(support_cnt)
 
+	_comp_version.resize(_comp_members.size())
+	_comp_version.fill(0)
+
 
 func _calibrate_baseline_scales(all_mask: PackedByteArray) -> void:
 	var all_list := PackedInt32Array()
@@ -990,19 +1225,29 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				has_vert[nb] = 1
 				vert_q.append(nb)
 
-	# Step A.2: Fast binary min-heap Dijkstra (integer node indices only!)
+	# Step A.2: Dijkstra over cantilever distance (integer node indices only!).
+	# Every vertical-chain node sits at distance 0, the smallest there is, so those are
+	# settled straight off the list; only cantilevered nodes go through the binary heap.
 	var heap_idx := PackedInt32Array()
 	var heap_d := PackedFloat32Array()
-	for ni in vert_q:
-		_heap_push_i(heap_idx, heap_d, ni, 0.0)
-
 	var settled := PackedByteArray()
 	settled.resize(_node_count)
-	while not heap_idx.is_empty():
-		var cur := _heap_pop_i(heap_idx, heap_d)
-		if settled[cur] == 1:
-			continue
-		settled[cur] = 1
+	var src_n := vert_q.size()
+	for si in range(src_n):
+		settled[vert_q[si]] = 1
+	var src_i := 0
+	while true:
+		var cur: int
+		if src_i < src_n:
+			cur = vert_q[src_i]
+			src_i += 1
+		elif not heap_idx.is_empty():
+			cur = _heap_pop_i(heap_idx, heap_d)
+			if settled[cur] == 1:
+				continue
+			settled[cur] = 1
+		else:
+			break
 		var cx := _n_x[cur]
 		var cy := _n_y[cur]
 		var cz := _n_z[cur]
@@ -1027,23 +1272,27 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				_heap_push_i(heap_idx, heap_d, nb, cand_d)
 
 	# Step B.0: Bottom-up tension pass for hanging blocks (kills floating green stalactites!)
-	var dyn_nodes: Array[int] = []
+	# Order: ascending Y (quarter-metre buckets), then ascending cantilever distance.
+	# Iterated forward for the bottom-up tension pass and backward for top-down flow.
+	# Each node's key is one int64 (Y bucket | cantilever | index), so the sort is the
+	# engine's own, with no script comparator; equal keys cannot happen (the index is in).
+	var keys := PackedInt64Array()
+	keys.resize(n_alive)
+	var dyn_count := 0
 	for k in range(n_alive):
 		var ni := alive_ids[k]
 		if _n_static[ni] == 1 or _n_ground[ni] == 1 or _n_glass[ni] == 1:
 			continue
-		dyn_nodes.append(ni)
-
-	# Sort ascending Y once, then iterate forward for bottom-up tension & reverse for top-down flow!
-	var n_y_ref := _n_y
-	var n_cd_ref := _n_cd
-	dyn_nodes.sort_custom(func(a: int, b: int) -> bool:
-		var ya: int = int(roundf(n_y_ref[a] * 4.0))
-		var yb: int = int(roundf(n_y_ref[b] * 4.0))
-		if ya != yb:
-			return ya < yb
-		return n_cd_ref[a] < n_cd_ref[b]
-	)
+		var cd_now := _n_cd[ni]
+		var cd_q: int = _SORT_CD_MAX if cd_now >= 2000.0 else int(cd_now * 65536.0)
+		keys[dyn_count] = _n_sort_base[ni] | (cd_q << _SORT_IDX_BITS)
+		dyn_count += 1
+	keys.resize(dyn_count)
+	keys.sort()
+	var dyn_nodes := PackedInt32Array()
+	dyn_nodes.resize(dyn_count)
+	for k in range(dyn_count):
+		dyn_nodes[k] = keys[k] & _SORT_IDX_MASK
 
 	var hanging := PackedByteArray()
 	hanging.resize(_node_count)
@@ -1107,7 +1356,7 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 	var h_others := PackedInt32Array()
 	var h_w := PackedFloat32Array()
 
-	for rev_i in range(dyn_nodes.size() - 1, -1, -1):
+	for rev_i in range(dyn_count - 1, -1, -1):
 		var ni: int = dyn_nodes[rev_i]
 		if hanging[ni] == 1:
 			continue
@@ -1555,17 +1804,33 @@ func _build_island_dict_dense(chunk_indices: PackedInt32Array, snapped_joints: A
 # Fast Scope & Binary Min-Heap Helpers
 # =========================================================================
 
+# The building components `node_indices` belong to, in first-seen order.
+func _component_ids_of(node_indices: PackedInt32Array) -> PackedInt32Array:
+	var seen: Dictionary = {}
+	var out := PackedInt32Array()
+	for ni in node_indices:
+		var cid := _n_comp_id[ni]
+		if cid >= 0 and cid < _comp_members.size() and not seen.has(cid):
+			seen[cid] = true
+			out.append(cid)
+	return out
+
+
+# Every alive member of `component_ids`, marked in `scope_mask` and listed in order.
+func _scope_of_components(component_ids: PackedInt32Array, scope_mask: PackedByteArray) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	for cid in component_ids:
+		if cid < 0 or cid >= _comp_members.size():
+			continue
+		for mi in _comp_members[cid]:
+			if _n_alive[mi] == 1 and scope_mask[mi] == 0:
+				scope_mask[mi] = 1
+				out.append(mi)
+	return out
+
+
 func _collect_affected_building_scope(removed_indices: PackedInt32Array, fallback_radius: float, scope_mask: PackedByteArray) -> PackedInt32Array:
-	var seen_comps: Dictionary = {}
-	var out: Array[int] = []
-	for ri in removed_indices:
-		var cid := _n_comp_id[ri]
-		if cid >= 0 and cid < _comp_members.size() and not seen_comps.has(cid):
-			seen_comps[cid] = true
-			for mi in _comp_members[cid]:
-				if _n_alive[mi] == 1 and scope_mask[mi] == 0:
-					scope_mask[mi] = 1
-					out.append(mi)
+	var out := _scope_of_components(_component_ids_of(removed_indices), scope_mask)
 
 	# Fallback only if removed blocks weren't part of a tracked building component
 	if out.is_empty():
@@ -1593,15 +1858,15 @@ func _collect_affected_building_scope(removed_indices: PackedInt32Array, fallbac
 								scope_mask[ni] = 1
 								out.append(ni)
 
-	return PackedInt32Array(out)
+	return out
 
 
 func _alive_in_scope(scope_list: PackedInt32Array, scope_mask: PackedByteArray) -> PackedInt32Array:
-	var out: Array[int] = []
+	var out := PackedInt32Array()
 	for ni in scope_list:
 		if scope_mask[ni] == 1 and _n_alive[ni] == 1:
 			out.append(ni)
-	return PackedInt32Array(out)
+	return out
 
 
 func _sever_node_joints(ni: int) -> void:

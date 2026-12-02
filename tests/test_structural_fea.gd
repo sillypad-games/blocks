@@ -22,6 +22,8 @@ func _ready() -> void:
 	_test_dynamic_chunk_creation_and_shape_cap()
 	await _test_tint_blocks_and_stress_vision_overlay()
 	_test_hanging_tension_overturning_and_predictive_async()
+	_test_split_solve_and_component_versions()
+	_test_async_fracture_waves()
 
 	print("")
 	print("=".repeat(60))
@@ -608,3 +610,278 @@ func _test_hanging_tension_overturning_and_predictive_async() -> void:
 	_assert(int(pstats["hits"]) == 1, "apply_blast adopted pre-computed WorkerThreadPool result (hits=%d)" % int(pstats["hits"]))
 	_assert((pres["destroyed"] as Array).size() >= 1, "Predictive blast destroyed targeted pillar blocks")
 	psys.cancel_all_predictions()
+
+
+# =========================================================================
+# 7. Split Solve (begin_removal / continue_fracture) & Per-Building Versions
+# =========================================================================
+
+# A 4-pillar, 3-segment tower under a 5x5 roof, as solver entries, at `offset_x`.
+func _tower_entries(prefix: String, offset_x: float) -> Dictionary:
+	var entries: Dictionary = {}
+	var corners := [Vector2(-3.0, -3.0), Vector2(3.0, -3.0), Vector2(-3.0, 3.0), Vector2(3.0, 3.0)]
+	for ci in range(corners.size()):
+		var cp: Vector2 = corners[ci]
+		for sy in range(3):
+			var bid := "%s_p%d_%d" % [prefix, ci, sy]
+			entries[bid] = {
+				"id": bid,
+				"center": Vector3(offset_x + cp.x, 0.6 + float(sy) * 1.2, cp.y),
+				"size": Vector3(1.2, 1.2, 1.2),
+				"material": "stone",
+				"tags": PackedStringArray(["destructible", "support"]),
+			}
+	for ix in range(-2, 3):
+		for iz in range(-2, 3):
+			var bid := "%s_roof_%d_%d" % [prefix, ix + 2, iz + 2]
+			entries[bid] = {
+				"id": bid,
+				"center": Vector3(offset_x + float(ix) * 1.4, 4.1, float(iz) * 1.4),
+				"size": Vector3(1.4, 1.0, 1.4),
+				"material": "concrete",
+				"tags": PackedStringArray(["destructible"]),
+			}
+	return entries
+
+
+func _two_tower_entries() -> Dictionary:
+	var entries := _tower_entries("a", -20.0)
+	entries.merge(_tower_entries("b", 20.0))
+	return entries
+
+
+# The same two towers as Blocks with authored ids, so two systems can be compared.
+func _two_tower_blocks() -> Array[Block]:
+	var blocks: Array[Block] = []
+	var entries := _two_tower_entries()
+	for k in entries:
+		var e: Dictionary = entries[k]
+		var b := Block.new()
+		b.block_id = str(k)
+		b.block_name = str(k)
+		b.category = BlockCategories.STRUCTURE
+		b.collision_shape = BlockCategories.SHAPE_BOX
+		b.collision_size = e["size"]
+		b.position = e["center"]
+		b.interaction = BlockCategories.INTERACT_SOLID
+		b.material_id = e["material"]
+		b.tags = e["tags"]
+		b.params = {"hp": 40.0}
+		blocks.append(b)
+	return blocks
+
+
+func _sorted_ids(ids: Array) -> Array:
+	var out: Array = ids.duplicate()
+	out.sort()
+	return out
+
+
+func _wave_ids(waves: Array) -> Array:
+	var out: Array = []
+	for w in waves:
+		var ids: Array = []
+		for isl in (w as Dictionary).get("detached_islands", []):
+			ids.append_array((isl as Dictionary).get("block_ids", []))
+		ids.sort()
+		out.append(ids)
+	return out
+
+
+func _stress_maps_match(a: Dictionary, b: Dictionary) -> bool:
+	if a.size() != b.size():
+		return false
+	for k in a:
+		if not b.has(k) or absf(float(a[k]) - float(b[k])) > 0.0001:
+			return false
+	return true
+
+
+func _test_split_solve_and_component_versions() -> void:
+	_section("Split Solve, Per-Building Versions & Scoped Adoption")
+
+	var entries := _two_tower_entries()
+	var removed: Array = ["a_p1_0", "a_p2_0", "a_p3_0"]
+
+	# A. begin_removal + continue_fracture on a clone + adopt == solve_after_removal
+	var whole := BlockStructuralSolver.new()
+	whole.setup(entries, 0.0)
+	_assert(whole.get_component_count() == 2, "Two separate towers index as 2 building components (got %d)" % whole.get_component_count())
+	var whole_res := whole.solve_after_removal(removed)
+
+	var split := BlockStructuralSolver.new()
+	split.setup(entries, 0.0)
+	var stage := split.begin_removal(removed)
+	_assert(not bool(stage["complete"]), "begin_removal leaves the progressive waves for a worker (complete=false)")
+	_assert((stage["fracture_waves"] as Array).is_empty(), "begin_removal returns no fracture waves of its own")
+	var comp_ids: PackedInt32Array = stage["component_ids"]
+	_assert(comp_ids.size() == 1, "The removal touched exactly one building component (got %d)" % comp_ids.size())
+	var worker := split.clone_local_subgraph(Vector3.ZERO)
+	var rest := worker.continue_fracture(comp_ids)
+	split.adopt_component_state(worker, comp_ids)
+
+	var split_detached: Array = (stage["all_detached_ids"] as Array).duplicate()
+	split_detached.append_array(rest["all_detached_ids"])
+	_assert(_sorted_ids(split_detached) == _sorted_ids(whole_res["all_detached_ids"]),
+		"Split solve detaches exactly the blocks the one-call solve does (%d)" % split_detached.size())
+	_assert(_wave_ids(rest["fracture_waves"]) == _wave_ids(whole_res["fracture_waves"]),
+		"Split solve produces the same fracture waves, block for block (%d waves)" % (rest["fracture_waves"] as Array).size())
+	_assert(_stress_maps_match(split.get_stress_map(), whole.get_stress_map()),
+		"Split solve leaves the same resting stress as the one-call solve")
+	_assert((whole_res["all_detached_ids"] as Array).size() >= 20,
+		"...and that collapse is the real one (3 of 4 supports gone, detached=%d)" % (whole_res["all_detached_ids"] as Array).size())
+
+	# B. A change to one building leaves the other building's version alone
+	var ver := BlockStructuralSolver.new()
+	ver.setup(entries, 0.0)
+	var comps_a := ver.component_ids_for_blocks(["a_p0_0"])
+	var comps_b := ver.component_ids_for_blocks(["b_p0_0"])
+	_assert(comps_a.size() == 1 and comps_b.size() == 1 and comps_a[0] != comps_b[0],
+		"component_ids_for_blocks tells the two towers apart")
+	_assert(ver.component_ids_for_blocks(["no_such_block"]).is_empty(), "An unknown block belongs to no component")
+	var va := ver.get_component_versions(comps_a)
+	var vb := ver.get_component_versions(comps_b)
+	# Clone BEFORE anything changes: this is a rocket in flight toward tower A.
+	var in_flight := ver.clone_local_subgraph(Vector3.ZERO)
+	var flight_res := in_flight.solve_after_removal(["a_p1_0", "a_p2_0", "a_p3_0"])
+	ver.solve_after_removal(["b_p1_0"])
+	_assert(ver.components_unchanged(comps_a, va), "Blasting tower B leaves tower A's version unchanged")
+	_assert(not ver.components_unchanged(comps_b, vb), "Blasting tower B changes tower B's version")
+
+	# C. Adopting the in-flight solve for tower A keeps what happened to tower B meanwhile
+	var b_before := ver.get_block_stress("b_p0_0")
+	ver.adopt_speculative_clone(in_flight, flight_res, comps_a)
+	var after := ver.get_stress_map()
+	_assert(not after.has("a_p1_0") and not after.has("a_roof_2_2"),
+		"Scoped adoption brings in tower A's collapse")
+	_assert(not after.has("b_p1_0"), "Scoped adoption keeps tower B's own removal (not overwritten by the older clone)")
+	_assert(is_equal_approx(ver.get_block_stress("b_p0_0"), b_before),
+		"Scoped adoption leaves tower B's stress as tower B's own solve left it")
+	_assert(not ver.components_unchanged(comps_a, va), "Adopting a solve for tower A changes tower A's version")
+
+	# D. A cancelled continuation stops early and says so
+	var cancel_src := BlockStructuralSolver.new()
+	cancel_src.setup(entries, 0.0)
+	var cancel_stage := cancel_src.begin_removal(removed)
+	var cancel_worker := cancel_src.clone_local_subgraph(Vector3.ZERO)
+	cancel_worker.request_cancel()
+	var cancel_res := cancel_worker.continue_fracture(cancel_stage["component_ids"])
+	_assert(bool(cancel_res["cancelled"]) and (cancel_res["fracture_waves"] as Array).is_empty(),
+		"request_cancel() stops continue_fracture before its first wave")
+
+
+# =========================================================================
+# 8. BlockDestructionSystem "async_fracture": Waves Solved On A Worker
+# =========================================================================
+
+func _test_async_fracture_waves() -> void:
+	_section("Async Fracture — Cold Blast Waves On A Worker")
+
+	var cfg := {"ground_y": 0.0, "use_structural_fea": true, "defer_fracture_waves": true}
+	var inline_sys := BlockDestructionSystem.new()
+	inline_sys.setup(null, _two_tower_blocks(), cfg)
+	var async_cfg := cfg.duplicate()
+	async_cfg["async_fracture"] = true
+	var sys := BlockDestructionSystem.new()
+	sys.setup(null, _two_tower_blocks(), async_cfg)
+
+	# Tower A stands at x=-20; its pillar bases are at (-23|-17, 0.6, -3|3).
+	var a_p1 := Vector3(-17.0, 0.6, -3.0)
+	var a_p2 := Vector3(-23.0, 0.6, 3.0)
+	var a_p3 := Vector3(-17.0, 0.6, 3.0)
+	var b_p1 := Vector3(23.0, 0.6, -3.0)
+	var b_p2 := Vector3(17.0, 0.6, 3.0)
+
+	# A. One cold blast: nothing solved inline, the waves arrive from the worker
+	var inline_res := inline_sys.apply_blast(a_p1, 2.0, 120.0)
+	var res := sys.apply_blast(a_p1, 2.0, 120.0)
+	_assert((res["destroyed"] as Array).size() == (inline_res["destroyed"] as Array).size() and (res["destroyed"] as Array).size() >= 1,
+		"Async cold blast destroys the same blocks at once as the inline one (%d)" % (res["destroyed"] as Array).size())
+	_assert(int(res["pending_fracture_id"]) > 0 and (res["fracture_waves"] as Array).is_empty(),
+		"Async cold blast returns a pending_fracture_id and no inline waves")
+	_assert(sys.get_pending_fracture_count() == 1, "One fracture solve is pending on the worker")
+	var done := sys.flush_fracture_results()
+	_assert(done.size() == 1 and int(done[0]["pending_fracture_id"]) == int(res["pending_fracture_id"]),
+		"flush_fracture_results hands back that blast's solve")
+	_assert(sys.get_pending_fracture_count() == 0, "Nothing is left pending after the flush")
+	_assert(_wave_ids(done[0]["fracture_waves"]) == _wave_ids(inline_res["fracture_waves"]),
+		"The worker's waves are the inline solver's waves, block for block (%d waves)" % (done[0]["fracture_waves"] as Array).size())
+	_assert(float(done[0]["elapsed_sec"]) >= 0.0 and (done[0]["origin"] as Vector3).is_equal_approx(a_p1),
+		"The result carries the blast origin and the time since the blast")
+	_assert(_stress_maps_match(sys.get_stress_map(), inline_sys.get_stress_map()),
+		"After adoption the async system's stress matches the inline system's")
+
+	# B. Two more blasts on the SAME tower before the first is solved: the later one
+	#    takes over. Its waves are ONE cascade from the tower as both blasts left it,
+	#    not the first blast's cascade followed by the second's (which is what solving
+	#    inline gives, and can bring down different blocks).
+	var first := sys.apply_blast(a_p2, 2.0, 120.0)
+	var second := sys.apply_blast(a_p3, 2.0, 120.0)
+	_assert(int(first["pending_fracture_id"]) > 0 and int(second["pending_fracture_id"]) > int(first["pending_fracture_id"]),
+		"Each cold blast gets its own pending id")
+	_assert(sys.get_pending_fracture_count() == 1, "A second blast on the same building supersedes the first's pending solve")
+	done = sys.flush_fracture_results()
+	_assert(done.size() == 1 and int(done[0]["pending_fracture_id"]) == int(second["pending_fracture_id"]),
+		"Only the later blast's solve is handed back")
+
+	# The reference: a bare solver given the same three removals, cascading once at the end.
+	var ref := BlockStructuralSolver.new()
+	ref.setup(_two_tower_entries(), 0.0)
+	var blast_ids := func(result: Dictionary) -> Array:
+		var ids: Array = []
+		for d in result["destroyed"]:
+			ids.append(str((d as Dictionary)["id"]))
+		return ids
+	ref.solve_after_removal(blast_ids.call(res))
+	ref.begin_removal(blast_ids.call(first))
+	var ref_stage := ref.begin_removal(blast_ids.call(second))
+	var ref_rest := ref.continue_fracture(ref_stage["component_ids"])
+	_assert(_wave_ids(done[0]["fracture_waves"]) == _wave_ids(ref_rest["fracture_waves"]),
+		"The superseding solve is one cascade from the tower as both blasts left it (%d waves)" % (done[0]["fracture_waves"] as Array).size())
+
+	var async_fallen: Array = []
+	var rehydrated := true
+	for w in done[0]["fracture_waves"]:
+		var wave_res := sys.commit_fracture_wave(w as Dictionary)
+		async_fallen.append_array(wave_res["committed_ids"])
+		for isl in (w as Dictionary).get("detached_islands", []):
+			for bd in (isl as Dictionary).get("blocks", []):
+				if (bd as Dictionary).get("block") == null:
+					rehydrated = false
+	_assert(async_fallen.size() >= 10, "3 of 4 supports gone: committing the worker's waves brings the roof down (%d blocks)" % async_fallen.size())
+	_assert(rehydrated, "Worker-solved islands carry their main-thread Block references")
+	_assert(_stress_maps_match(sys.get_stress_map(), ref.get_stress_map()),
+		"...and the system's resting stress is that reference solver's")
+
+	# C. A prediction for tower B survives all of that (tower A's changes are not its business)
+	sys.reset_all()
+	var queued := sys.begin_predictive_blast(7, b_p1, 2.0, 120.0)
+	_assert(queued, "begin_predictive_blast queues a prediction for tower B")
+	var tid: int = int((sys._predictions[7] as Dictionary)["task_id"])
+	while not WorkerThreadPool.is_task_completed(tid):
+		OS.delay_usec(100)
+	sys.apply_blast(a_p1, 2.0, 120.0)
+	sys.flush_fracture_results()
+	var hit_res := sys.apply_blast(b_p1, 2.0, 120.0, {"prediction_key": 7})
+	var stats := sys.get_prediction_stats()
+	_assert(int(stats["hits"]) == 1 and int(stats["misses"]) == 0,
+		"A blast on tower A does not invalidate tower B's in-flight prediction (hits=%d misses=%d)" % [int(stats["hits"]), int(stats["misses"])])
+	_assert(int(hit_res["pending_fracture_id"]) == 0, "An adopted prediction leaves nothing pending")
+
+	# D. ...but a blast on tower B itself does
+	sys.begin_predictive_blast(8, b_p2, 2.0, 120.0)
+	sys.apply_blast(Vector3(23.0, 0.6, 3.0), 2.0, 120.0)
+	var miss_res := sys.apply_blast(b_p2, 2.0, 120.0, {"prediction_key": 8})
+	stats = sys.get_prediction_stats()
+	_assert(int(stats["misses"]) == 1, "A blast on tower B invalidates tower B's in-flight prediction (misses=%d)" % int(stats["misses"]))
+	_assert(int(miss_res["pending_fracture_id"]) > 0, "The missed prediction falls back to the async cold path")
+
+	# E. Teardown leaves no worker task behind; reset restores everything
+	sys.cancel_all_predictions()
+	_assert(sys.get_pending_fracture_count() == 0 and sys._abandoned_tasks.is_empty(),
+		"cancel_all_predictions waits out every worker task (predictions, fracture solves, abandoned)")
+	sys.reset_all()
+	_assert(int(sys.get_stats()["destroyed_count"]) == 0, "reset_all restores every block after async blasts")
+	_assert(bool(sys.get_structural_solver().validate_equilibrium()["stable"]), "...and the solver is back in equilibrium")
+	inline_sys.cancel_all_predictions()
+

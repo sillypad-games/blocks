@@ -47,6 +47,7 @@ func _ready() -> void:
 	_test_builder_output()
 	_test_collision_export()
 	_test_lifecycle()
+	_test_unregister_many()
 	_test_material_cache()
 	_test_spatial_queries()
 	_test_edge_cases()
@@ -716,6 +717,85 @@ func _test_lifecycle() -> void:
 	_assert(parent.child_ids.size() == 0, "parent has 0 children after child unregister")
 
 	_registry.clear()
+
+
+## unregister_many() must leave exactly what unregister() on each id leaves: the same
+## blocks gone, the same bucket and grid ORDER for the rest, the same parent links.
+func _test_unregister_many() -> void:
+	_section("Lifecycle — unregister_many Equals unregister, One By One")
+
+	var regs: Array[BlockRegistry] = []
+	var removed_log: Array = [[], []]
+	var parents: Array[Block] = []
+	for r in range(2):
+		var reg := BlockRegistry.new()
+		reg.name = "BulkRegistry%d" % r
+		add_child(reg)
+		regs.append(reg)
+		var parent := _make_block("bulk_parent", BlockCategories.STRUCTURE,
+			BlockCategories.SHAPE_BOX, Vector3(2, 2, 2), Vector3.ZERO, BlockCategories.INTERACT_SOLID)
+		parent.block_id = "bulk_parent"
+		reg.register(parent)
+		parents.append(parent)
+		for i in range(60):
+			var cat: int = BlockCategories.PROP if i % 3 == 0 else BlockCategories.STRUCTURE
+			# Spread over several 20 m grid cells, several blocks per cell.
+			var b := _make_block("bulk_%d" % i, cat, BlockCategories.SHAPE_BOX, Vector3(1, 1, 1),
+				Vector3(float(i % 10) * 7.0, 0, floorf(float(i) / 10.0) * 9.0), BlockCategories.INTERACT_SOLID)
+			b.block_id = "bulk_%d" % i
+			if i % 5 == 0:
+				b.parent_id = "bulk_parent"
+			reg.register(b)
+		var sink: Array = removed_log[r]
+		reg.block_removed.connect(func(blk: Block) -> void: sink.append(blk.block_id))
+
+	# 23 ids (over the bulk threshold), out of registration order, one unknown, one twice.
+	var doomed: Array = ["bulk_missing"]
+	for i in range(58, 0, -3):
+		doomed.append("bulk_%d" % i)
+	doomed.append("bulk_55")
+	doomed.append("bulk_0")
+	_assert(doomed.size() >= BlockRegistry.BULK_UNREGISTER_MIN, "The batch is big enough to take the bulk path (%d ids)" % doomed.size())
+
+	for id_v in doomed:
+		regs[0].unregister(str(id_v))
+	var bulk_count: int = regs[1].unregister_many(doomed)
+
+	var ids_of := func(arr: Array) -> Array:
+		var out: Array = []
+		for b in arr:
+			out.append((b as Block).block_id)
+		return out
+
+	_assert(bulk_count == 21, "unregister_many returns how many were registered (got %d)" % bulk_count)
+	_assert(regs[0].get_block_count() == regs[1].get_block_count() and regs[1].get_block_count() == 40,
+		"Both registries hold the same 40 blocks")
+	var same_buckets := true
+	for cat in [BlockCategories.PROP, BlockCategories.STRUCTURE]:
+		if ids_of.call(regs[0].get_blocks_by_category(cat)) != ids_of.call(regs[1].get_blocks_by_category(cat)):
+			same_buckets = false
+	_assert(same_buckets, "Category buckets match, order included")
+	_assert(ids_of.call(regs[0].get_blocks_near(Vector3(30, 0, 25), 200.0)) == ids_of.call(regs[1].get_blocks_near(Vector3(30, 0, 25), 200.0)),
+		"The spatial grid matches, order included")
+	_assert(regs[1].get_blocks_near(Vector3(30, 0, 25), 200.0).size() == 40, "...and still finds every survivor")
+	_assert(parents[0].child_ids == parents[1].child_ids and parents[1].child_ids.size() == 7,
+		"The parent lost the same child links (%d left)" % parents[1].child_ids.size())
+	_assert(removed_log[0] == removed_log[1] and (removed_log[1] as Array).size() == 21,
+		"block_removed fired for the same blocks in the same order")
+	_assert(regs[1].get_block("bulk_55") == null and regs[1].get_block("bulk_2") != null,
+		"A removed block is gone and its neighbour is still registered")
+
+	# A handful takes the one-by-one path and gives the same answer.
+	_assert(regs[1].unregister_many(["bulk_2", "bulk_3", "bulk_missing"]) == 2, "A small batch returns its count too")
+	regs[0].unregister("bulk_2")
+	regs[0].unregister("bulk_3")
+	_assert(ids_of.call(regs[0].get_blocks_by_category(BlockCategories.STRUCTURE)) == ids_of.call(regs[1].get_blocks_by_category(BlockCategories.STRUCTURE))
+		and ids_of.call(regs[0].get_blocks_by_category(BlockCategories.PROP)) == ids_of.call(regs[1].get_blocks_by_category(BlockCategories.PROP)),
+		"...and leaves the same buckets")
+	_assert(regs[1].unregister_many([]) == 0, "An empty batch is a no-op")
+
+	for reg in regs:
+		reg.free()
 
 
 func _test_material_cache() -> void:
