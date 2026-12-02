@@ -1,12 +1,15 @@
 class_name BlockStructuralSolver
 extends RefCounted
-## Fast (<2 ms) loose-FEA structural stress-graph & progressive-fracture solver.
+## High-performance (<5 ms) loose-FEA structural stress-graph & progressive-fracture solver.
 ##
-## Builds an automatic AABB face-contact joint graph from blocks, calibrates
-## resting dead-load baseline equilibrium on setup(), and runs an on-the-fly
-## top-down load-flow + cantilever bending-moment solver whenever blocks are
-## removed — outputting immediate disconnected islands, timed progressive
-## fracture waves with overturning pivot/tip axes, and a live stress heatmap.
+## Uses dense integer-indexed PackedArrays for all hot solver loops (binary min-heap
+## cantilever Dijkstra, bottom-up tension snapping for hanging blocks, top-down
+## load-flow + bending moment, Center-of-Mass overturning collapse) and scopes each
+## solve to the affected building component(s).
+##
+## Thread-safe speculative cloning (`clone_local_subgraph`) shares immutable topology
+## PackedArrays read-only and duplicates only mutable state via C++ memcpy (<0.1 ms)
+## so WorkerThreadPool can pre-solve rocket impacts off the main thread while rockets fly.
 ##
 ## Zero game dependencies — operates purely on generic block entry dictionaries.
 
@@ -88,23 +91,70 @@ var _max_waves: int = DEFAULT_MAX_WAVES
 var _max_chunk_blocks: int = MAX_CHUNK_BLOCKS
 var _wave_delay_step: float = WAVE_DELAY_STEP
 
-## block_id -> node dict
-var _nodes: Dictionary = {}
-## Ordered list of joint dicts (index == joint id)
-var _joints: Array[Dictionary] = []
-## block_id -> Array[int] of incident joint indices
-var _adj: Dictionary = {}
-## Vector3i -> Array[String] spatial hash of all nodes
+# Metadata / ID maps (read-only after setup)
+var _node_count: int = 0
+var _joint_count: int = 0
+var _id_to_idx: Dictionary = {}
+var _idx_to_id: PackedStringArray = PackedStringArray()
+var _node_meta: Array[Dictionary] = []
+
+# Dense immutable node geometry & structural properties (safe to share read-only with worker clones)
+var _n_x: PackedFloat32Array = PackedFloat32Array()
+var _n_y: PackedFloat32Array = PackedFloat32Array()
+var _n_z: PackedFloat32Array = PackedFloat32Array()
+var _n_min_x: PackedFloat32Array = PackedFloat32Array()
+var _n_max_x: PackedFloat32Array = PackedFloat32Array()
+var _n_min_y: PackedFloat32Array = PackedFloat32Array()
+var _n_max_y: PackedFloat32Array = PackedFloat32Array()
+var _n_min_z: PackedFloat32Array = PackedFloat32Array()
+var _n_max_z: PackedFloat32Array = PackedFloat32Array()
+var _n_mass: PackedFloat32Array = PackedFloat32Array()
+var _n_init_cd: PackedFloat32Array = PackedFloat32Array()
+var _n_glass: PackedByteArray = PackedByteArray()
+var _n_static: PackedByteArray = PackedByteArray()
+var _n_ground: PackedByteArray = PackedByteArray()
+var _n_anchor: PackedByteArray = PackedByteArray()
+var _n_ground_bearing: PackedByteArray = PackedByteArray()
+var _n_comp_id: PackedInt32Array = PackedInt32Array()
+var _n_adj: Array[PackedInt32Array] = []
+
+# Dense immutable joint properties
+var _j_a: PackedInt32Array = PackedInt32Array()
+var _j_b: PackedInt32Array = PackedInt32Array()
+var _j_vert: PackedByteArray = PackedByteArray()
+var _j_glass: PackedByteArray = PackedByteArray()
+var _j_comp_cap: PackedFloat32Array = PackedFloat32Array()
+var _j_shear_cap: PackedFloat32Array = PackedFloat32Array()
+var _j_tension_cap: PackedFloat32Array = PackedFloat32Array()
+var _j_max_cant: PackedFloat32Array = PackedFloat32Array()
+var _j_bscale: PackedFloat32Array = PackedFloat32Array()
+var _j_mx: PackedFloat32Array = PackedFloat32Array()
+var _j_my: PackedFloat32Array = PackedFloat32Array()
+var _j_mz: PackedFloat32Array = PackedFloat32Array()
+
+# Dense MUTABLE solver state (duplicated via C++ memcpy for worker clones!)
+var _n_alive: PackedByteArray = PackedByteArray()
+var _n_stress: PackedFloat32Array = PackedFloat32Array()
+var _n_cd: PackedFloat32Array = PackedFloat32Array()
+var _n_load: PackedFloat32Array = PackedFloat32Array()
+var _n_moment: PackedFloat32Array = PackedFloat32Array()
+var _j_intact: PackedByteArray = PackedByteArray()
+var _j_tension: PackedByteArray = PackedByteArray()
+var _j_stress: PackedFloat32Array = PackedFloat32Array()
+var _j_load: PackedFloat32Array = PackedFloat32Array()
+var _j_moment: PackedFloat32Array = PackedFloat32Array()
+
+# Building component lookup (comp_id -> PackedInt32Array of member node indices + anchor neighbors)
+var _comp_members: Array[PackedInt32Array] = []
+var _comp_init_supports: PackedInt32Array = PackedInt32Array()
+
+# Spatial hash (Vector3i -> PackedInt32Array of node indices)
 var _spatial_grid: Dictionary = {}
-## block_id -> initial building component id (non-static-anchor connected structures)
-var _initial_comp_id: Dictionary = {}
-## comp_id -> initial ground-supported block count for overturning/support-loss check
-var _initial_comp_supports: Dictionary = {}
+# Whether this instance is a worker clone (skips Block Object refs in island dicts)
+var _is_worker_clone: bool = false
 
 
 ## Build the structural contact graph and calibrate resting dead-load equilibrium.
-## `entries`: Dictionary mapping `block_id -> entry_dict` (from BlockDestructionSystem
-## or lightweight `{id, center, size, aabb?, tags?, material?, is_anchor?, block?}`).
 func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) -> void:
 	_clear()
 	_ground_y = ground_y
@@ -117,111 +167,169 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 	if config.has("wave_delay_step"):
 		_wave_delay_step = maxf(float(config["wave_delay_step"]), 0.02)
 
-	# 1. Create structural nodes
+	# 1. Create dense node arrays
+	_node_count = entries.size()
+	_idx_to_id.resize(_node_count)
+	_node_meta.resize(_node_count)
+	_n_x.resize(_node_count)
+	_n_y.resize(_node_count)
+	_n_z.resize(_node_count)
+	_n_min_x.resize(_node_count)
+	_n_max_x.resize(_node_count)
+	_n_min_y.resize(_node_count)
+	_n_max_y.resize(_node_count)
+	_n_min_z.resize(_node_count)
+	_n_max_z.resize(_node_count)
+	_n_mass.resize(_node_count)
+	_n_init_cd.resize(_node_count)
+	_n_glass.resize(_node_count)
+	_n_static.resize(_node_count)
+	_n_ground.resize(_node_count)
+	_n_anchor.resize(_node_count)
+	_n_ground_bearing.resize(_node_count)
+	_n_comp_id.resize(_node_count)
+	_n_alive.resize(_node_count)
+	_n_stress.resize(_node_count)
+	_n_cd.resize(_node_count)
+	_n_load.resize(_node_count)
+	_n_moment.resize(_node_count)
+
+	var adj_lists: Array = []
+	adj_lists.resize(_node_count)
+
+	var idx := 0
 	for bid_var in entries:
 		var bid := str(bid_var)
 		var raw: Dictionary = entries[bid_var]
-		var node := _make_node(bid, raw)
-		_nodes[bid] = node
-		_adj[bid] = [] as Array[int]
-		_grid_insert(bid, node["aabb"] as AABB)
+		_id_to_idx[bid] = idx
+		_idx_to_id[idx] = bid
+		adj_lists[idx] = [] as Array[int]
+		_init_node(idx, bid, raw)
+		idx += 1
 
 	# 2. Discover face-touching joints via spatial hash
-	_build_joints()
+	_build_joints(adj_lists)
+
+	# Convert adjacency lists to compact PackedInt32Arrays
+	_n_adj.resize(_node_count)
+	for i in range(_node_count):
+		_n_adj[i] = PackedInt32Array(adj_lists[i])
+
+	# Compute ground-bearing flags (directly grounded OR vertical joint onto static anchor below)
+	for i in range(_node_count):
+		if _n_static[i] == 1:
+			_n_ground_bearing[i] = 0
+		elif _n_ground[i] == 1:
+			_n_ground_bearing[i] = 1
+		else:
+			var gb := 0
+			var my_y := _n_y[i]
+			for jid in _n_adj[i]:
+				if _j_vert[jid] == 0:
+					continue
+				var other := _j_b[jid] if _j_a[jid] == i else _j_a[jid]
+				if _n_static[other] == 1 and _n_y[other] < my_y - 0.05:
+					gb = 1
+					break
+			_n_ground_bearing[i] = gb
+
+	# Partition into per-building components (excluding static plaza anchors)
 	_index_initial_buildings()
 
-	# 3. Initial dead-load equilibrium calibration (unless explicitly disabled)
+	# 3. Initial dead-load equilibrium calibration
 	var calibrate: bool = bool(config.get("calibrate_baseline", true))
-	var all_ids := _all_alive_ids()
-	_compute_stress_for_subgraph(all_ids, false)
-	for bid: String in _nodes:
-		var nd: Dictionary = _nodes[bid]
-		nd["init_cantilever_dist"] = float(nd["cantilever_dist"])
+	var all_indices := PackedInt32Array()
+	all_indices.resize(_node_count)
+	for i in range(_node_count):
+		all_indices[i] = i
+	var all_mask := PackedByteArray()
+	all_mask.resize(_node_count)
+	all_mask.fill(1)
+
+	_compute_stress_dense(all_indices, all_mask, false)
+	for i in range(_node_count):
+		_n_init_cd[i] = _n_cd[i]
 	if calibrate:
-		_calibrate_baseline_scales(all_ids)
-		_compute_stress_for_subgraph(all_ids, true)
+		_calibrate_baseline_scales(all_mask)
+		_compute_stress_dense(all_indices, all_mask, true)
 
 
 ## Solve structural redistribution and progressive fracture after `removed_ids`
 ## are destroyed by a blast or external event.
-## Returns:
-##   {
-##     "immediate_islands": Array[Dictionary],
-##     "fracture_waves": Array[Dictionary],
-##     "all_detached_ids": Array[String],
-##     "stress_map": Dictionary (block_id -> float [0.0..2.0]),
-##   }
 func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
 	var max_waves: int = maxi(int(opts.get("max_waves", _max_waves)), 0)
 	var local_radius: float = maxf(float(opts.get("local_radius", _local_radius)), 4.0)
 
-	var newly_removed: Array[String] = []
-	var removed_centers: Array[Vector3] = []
+	var newly_removed: PackedInt32Array = PackedInt32Array()
 	for id_var in removed_ids:
 		var bid := str(id_var)
-		if not _nodes.has(bid):
+		if not _id_to_idx.has(bid):
 			continue
-		var node: Dictionary = _nodes[bid]
-		if not bool(node["alive"]):
+		var idx: int = int(_id_to_idx[bid])
+		if _n_alive[idx] == 0:
 			continue
-		node["alive"] = false
-		node["stress"] = 0.0
-		node["load_down"] = 0.0
-		_sever_node_joints(bid)
-		newly_removed.append(bid)
-		removed_centers.append(node["center"] as Vector3)
+		_n_alive[idx] = 0
+		_n_stress[idx] = 0.0
+		_n_load[idx] = 0.0
+		_sever_node_joints(idx)
+		newly_removed.append(idx)
 
 	if newly_removed.is_empty():
 		return {
 			"immediate_islands": [] as Array[Dictionary],
 			"fracture_waves": [] as Array[Dictionary],
 			"all_detached_ids": [] as Array[String],
-			"stress_map": get_stress_map(),
+			"stress_map": {} if _is_worker_clone else get_stress_map(),
 		}
 
-	# Restrict solve to affected local subgraph around the blast
-	var subgraph_set := _collect_local_subgraph(removed_centers, local_radius)
+	# Scope strictly to the affected building component(s) (O(building_size) instead of whole map!)
+	var scope_mask := PackedByteArray()
+	scope_mask.resize(_node_count)
+	var scope_list := _collect_affected_building_scope(newly_removed, local_radius, scope_mask)
+
 	var immediate_islands: Array[Dictionary] = []
 	var fracture_waves: Array[Dictionary] = []
 	var all_detached_ids: Array[String] = []
 
 	# Wave 0: Immediate disconnected islands (zero non-glass path to any base)
-	var wave0_comps := _find_disconnected_components(subgraph_set)
-	for comp_ids: Array in wave0_comps:
-		var sub_chunks := _split_large_island(comp_ids, _max_chunk_blocks)
-		for chunk_ids: Array in sub_chunks:
-			var island := _build_island_dict(chunk_ids, [])
+	var wave0_comps := _find_disconnected_components_dense(scope_list, scope_mask)
+	for comp_indices: PackedInt32Array in wave0_comps:
+		var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
+		for chunk_indices: PackedInt32Array in sub_chunks:
+			var island := _build_island_dict_dense(chunk_indices, [])
 			immediate_islands.append(island)
-			for cid: String in chunk_ids:
-				all_detached_ids.append(cid)
-				var cn: Dictionary = _nodes[cid]
-				cn["alive"] = false
-				cn["stress"] = 0.0
-				_sever_node_joints(cid)
-				subgraph_set.erase(cid)
+			for ci in chunk_indices:
+				all_detached_ids.append(_idx_to_id[ci])
+				_n_alive[ci] = 0
+				_n_stress[ci] = 0.0
+				scope_mask[ci] = 0
+				_sever_node_joints(ci)
 
 	# Waves 1 .. max_waves: Iterative progressive fracture
+	var joint_seen := PackedInt32Array()
+	joint_seen.resize(_joint_count)
+	var stamp := 0
+
 	for wave_idx in range(1, max_waves + 1):
-		var alive_sub := _alive_keys_of(subgraph_set)
+		var alive_sub := _alive_in_scope(scope_list, scope_mask)
 		if alive_sub.is_empty():
 			break
 
-		_compute_stress_for_subgraph(alive_sub, true)
+		_compute_stress_dense(alive_sub, scope_mask, true)
 
-		# Collect overloaded intact joints touching alive nodes in subgraph
-		var overloaded: Array[int] = []
-		var seen_j: Dictionary = {}
+		# Collect overloaded intact joints touching alive nodes in scope
+		stamp += 1
+		var overloaded := PackedInt32Array()
 		var max_stress := 0.0
-		for bid: String in alive_sub:
-			for jid: int in _adj[bid]:
-				if seen_j.has(jid):
+		for ni in alive_sub:
+			for jid in _n_adj[ni]:
+				if joint_seen[jid] == stamp:
 					continue
-				seen_j[jid] = true
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]):
+				joint_seen[jid] = stamp
+				if _j_intact[jid] == 0:
 					continue
-				var sr: float = float(j["stress_ratio"])
-				var is_g: bool = bool(j["is_glass"])
+				var sr := _j_stress[jid]
+				var is_g := (_j_glass[jid] == 1)
 				if (not is_g and sr > 1.0) or (is_g and sr > 0.75):
 					overloaded.append(jid)
 					if not is_g and sr > max_stress:
@@ -229,40 +337,38 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 
 		if overloaded.is_empty():
 			# Check global Center-of-Mass / support-footprint overturning on surviving structures
-			var overturn_jids := _find_overturning_joints(subgraph_set)
+			var overturn_jids := _find_overturning_joints_dense(alive_sub)
 			if overturn_jids.is_empty():
 				break
 			var overturn_snapped: Array[Dictionary] = []
-			for jid: int in overturn_jids:
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]):
+			for jid in overturn_jids:
+				if _j_intact[jid] == 0:
 					continue
-				j["intact"] = false
-				j["stress_ratio"] = 1.65
+				_j_intact[jid] = 0
+				_j_stress[jid] = 1.65
 				overturn_snapped.append({
 					"joint_id": jid,
-					"a": j["a"],
-					"b": j["b"],
-					"midpoint": j["midpoint"],
+					"a": _idx_to_id[_j_a[jid]],
+					"b": _idx_to_id[_j_b[jid]],
+					"midpoint": Vector3(_j_mx[jid], _j_my[jid], _j_mz[jid]),
 					"stress_ratio": 1.65,
 					"mode": "overturn",
 				})
 			if overturn_snapped.is_empty():
 				break
 			var ov_islands: Array[Dictionary] = []
-			var ov_comps := _find_disconnected_components(subgraph_set)
-			for comp_ids: Array in ov_comps:
-				var sub_chunks := _split_large_island(comp_ids, _max_chunk_blocks)
-				for chunk_ids: Array in sub_chunks:
-					var island := _build_island_dict(chunk_ids, overturn_snapped)
+			var ov_comps := _find_disconnected_components_dense(scope_list, scope_mask)
+			for comp_indices: PackedInt32Array in ov_comps:
+				var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
+				for chunk_indices: PackedInt32Array in sub_chunks:
+					var island := _build_island_dict_dense(chunk_indices, overturn_snapped)
 					ov_islands.append(island)
-					for cid: String in chunk_ids:
-						all_detached_ids.append(cid)
-						var cn: Dictionary = _nodes[cid]
-						cn["alive"] = false
-						cn["stress"] = 0.0
-						_sever_node_joints(cid)
-						subgraph_set.erase(cid)
+					for ci in chunk_indices:
+						all_detached_ids.append(_idx_to_id[ci])
+						_n_alive[ci] = 0
+						_n_stress[ci] = 0.0
+						scope_mask[ci] = 0
+						_sever_node_joints(ci)
 			fracture_waves.append({
 				"wave_index": wave_idx,
 				"delay_sec": _wave_delay_step * float(wave_idx),
@@ -274,21 +380,20 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 		# Snap peak-stress band so fractures propagate outward in timed waves
 		var snap_threshold: float = maxf(1.0, max_stress * 0.82)
 		var snapped_joints: Array[Dictionary] = []
-		for jid: int in overloaded:
-			var j: Dictionary = _joints[jid]
-			var sr: float = float(j["stress_ratio"])
-			var is_g: bool = bool(j["is_glass"])
-			var is_t: bool = bool(j.get("in_tension", false))
-			var should_snap: bool = (is_g and sr >= 0.75) or is_t or (not is_g and sr >= snap_threshold)
+		for jid in overloaded:
+			var sr := _j_stress[jid]
+			var is_g := (_j_glass[jid] == 1)
+			var is_t := (_j_tension[jid] == 1)
+			var should_snap := (is_g and sr >= 0.75) or is_t or (not is_g and sr >= snap_threshold)
 			if not should_snap:
 				continue
-			j["intact"] = false
-			var mode: String = "glass" if is_g else ("tension" if is_t else ("compression" if bool(j["is_vertical"]) else "cantilever"))
+			_j_intact[jid] = 0
+			var mode: String = "glass" if is_g else ("tension" if is_t else ("compression" if _j_vert[jid] == 1 else "cantilever"))
 			snapped_joints.append({
 				"joint_id": jid,
-				"a": j["a"],
-				"b": j["b"],
-				"midpoint": j["midpoint"],
+				"a": _idx_to_id[_j_a[jid]],
+				"b": _idx_to_id[_j_b[jid]],
+				"midpoint": Vector3(_j_mx[jid], _j_my[jid], _j_mz[jid]),
 				"stress_ratio": sr,
 				"mode": mode,
 			})
@@ -296,21 +401,19 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 		if snapped_joints.is_empty():
 			break
 
-		# Extract newly disconnected components caused by the snapped joints
 		var detached_islands: Array[Dictionary] = []
-		var comps := _find_disconnected_components(subgraph_set)
-		for comp_ids: Array in comps:
-			var sub_chunks := _split_large_island(comp_ids, _max_chunk_blocks)
-			for chunk_ids: Array in sub_chunks:
-				var island := _build_island_dict(chunk_ids, snapped_joints)
+		var comps := _find_disconnected_components_dense(scope_list, scope_mask)
+		for comp_indices: PackedInt32Array in comps:
+			var sub_chunks := _split_large_island_dense(comp_indices, _max_chunk_blocks)
+			for chunk_indices: PackedInt32Array in sub_chunks:
+				var island := _build_island_dict_dense(chunk_indices, snapped_joints)
 				detached_islands.append(island)
-				for cid: String in chunk_ids:
-					all_detached_ids.append(cid)
-					var cn: Dictionary = _nodes[cid]
-					cn["alive"] = false
-					cn["stress"] = 0.0
-					_sever_node_joints(cid)
-					subgraph_set.erase(cid)
+				for ci in chunk_indices:
+					all_detached_ids.append(_idx_to_id[ci])
+					_n_alive[ci] = 0
+					_n_stress[ci] = 0.0
+					scope_mask[ci] = 0
+					_sever_node_joints(ci)
 
 		fracture_waves.append({
 			"wave_index": wave_idx,
@@ -320,47 +423,46 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 		})
 
 	# Final stress pass on surviving intact blocks for live Stress Vision
-	var final_alive := _alive_keys_of(subgraph_set)
+	var final_alive := _alive_in_scope(scope_list, scope_mask)
 	if not final_alive.is_empty():
-		_compute_stress_for_subgraph(final_alive, true)
+		_compute_stress_dense(final_alive, scope_mask, true)
 
 	return {
 		"immediate_islands": immediate_islands,
 		"fracture_waves": fracture_waves,
 		"all_detached_ids": all_detached_ids,
-		"stress_map": get_stress_map(),
+		"stress_map": {} if _is_worker_clone else get_stress_map(),
 	}
 
 
-## Return live stress map for all alive destructible blocks (`block_id -> [0.0..2.0]`).
+## Return live stress map for all alive destructible blocks (`block_id -> float [0.0..2.0]`).
 func get_stress_map() -> Dictionary:
 	var out: Dictionary = {}
-	for bid: String in _nodes:
-		var node: Dictionary = _nodes[bid]
-		if not bool(node["alive"]) or bool(node["is_static_anchor"]):
+	for i in range(_node_count):
+		if _n_alive[i] == 0 or _n_static[i] == 1:
 			continue
-		out[bid] = clampf(float(node["stress"]), 0.0, 2.0)
+		out[_idx_to_id[i]] = clampf(_n_stress[i], 0.0, 2.0)
 	return out
 
 
 ## Return live stress ratio `[0.0..2.0]` for a single block (0.0 if dead/unknown).
 func get_block_stress(block_id: String) -> float:
-	if not _nodes.has(block_id):
+	if not _id_to_idx.has(block_id):
 		return 0.0
-	var node: Dictionary = _nodes[block_id]
-	if not bool(node["alive"]):
+	var idx: int = int(_id_to_idx[block_id])
+	if _n_alive[idx] == 0:
 		return 0.0
-	return clampf(float(node["stress"]), 0.0, 2.0)
+	return clampf(_n_stress[idx], 0.0, 2.0)
 
 
 func get_joint_count() -> int:
-	return _joints.size()
+	return _joint_count
 
 
 func get_intact_joint_count() -> int:
 	var count := 0
-	for j: Dictionary in _joints:
-		if bool(j["intact"]):
+	for j in range(_joint_count):
+		if _j_intact[j] == 1:
 			count += 1
 	return count
 
@@ -369,13 +471,13 @@ func get_intact_joint_count() -> int:
 func validate_equilibrium() -> Dictionary:
 	var max_stress := 0.0
 	var overloaded := 0
-	for j: Dictionary in _joints:
-		if not bool(j["intact"]):
+	for j in range(_joint_count):
+		if _j_intact[j] == 0:
 			continue
-		var sr: float = float(j["stress_ratio"])
+		var sr := _j_stress[j]
 		if sr > max_stress:
 			max_stress = sr
-		var is_g: bool = bool(j["is_glass"])
+		var is_g := (_j_glass[j] == 1)
 		if (not is_g and sr > 1.0) or (is_g and sr > 0.75):
 			overloaded += 1
 	return {
@@ -388,19 +490,25 @@ func validate_equilibrium() -> Dictionary:
 ## Restore all nodes to alive, restore all joints to intact, and recompute
 ## resting calibrated stress cleanly (O(N), zero graph rebuild).
 func reset_all() -> void:
-	for bid: String in _nodes:
-		var node: Dictionary = _nodes[bid]
-		node["alive"] = true
-		node["stress"] = 0.0
-		node["load_down"] = 0.0
-		node["cantilever_dist"] = 0.0
-	for j: Dictionary in _joints:
-		j["intact"] = true
-		j["stress_ratio"] = 0.0
-		j["carried_load"] = 0.0
-	var all_ids := _all_alive_ids()
-	if not all_ids.is_empty():
-		_compute_stress_for_subgraph(all_ids, true)
+	_n_alive.fill(1)
+	_n_stress.fill(0.0)
+	_n_load.fill(0.0)
+	_n_moment.fill(0.0)
+	_n_cd.fill(0.0)
+	_j_intact.fill(1)
+	_j_tension.fill(0)
+	_j_stress.fill(0.0)
+	_j_load.fill(0.0)
+	_j_moment.fill(0.0)
+	if _node_count > 0:
+		var all_indices := PackedInt32Array()
+		all_indices.resize(_node_count)
+		for i in range(_node_count):
+			all_indices[i] = i
+		var all_mask := PackedByteArray()
+		all_mask.resize(_node_count)
+		all_mask.fill(1)
+		_compute_stress_dense(all_indices, all_mask, true)
 
 
 ## Resolve structural material profile from tags, material_id, block name, and params.
@@ -442,19 +550,126 @@ static func resolve_profile(
 
 
 # =========================================================================
+# Ultra-Fast (<0.1 ms) Thread-Safe Worker Clone via C++ PackedArray memcpy
+# =========================================================================
+
+## Create a thread-safe worker clone in < 0.1 ms by sharing immutable topology
+## arrays read-only and duplicating ONLY mutable solver state via C++ memcpy.
+func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIUS) -> BlockStructuralSolver:
+	var clone := BlockStructuralSolver.new()
+	clone._is_worker_clone = true
+	clone._ground_y = _ground_y
+	clone._local_radius = _local_radius
+	clone._max_waves = _max_waves
+	clone._max_chunk_blocks = _max_chunk_blocks
+	clone._wave_delay_step = _wave_delay_step
+
+	clone._node_count = _node_count
+	clone._joint_count = _joint_count
+	# Read-only topology & metadata references (never mutated after setup())
+	clone._id_to_idx = _id_to_idx
+	clone._idx_to_id = _idx_to_id
+	clone._node_meta = _node_meta
+	clone._n_x = _n_x
+	clone._n_y = _n_y
+	clone._n_z = _n_z
+	clone._n_min_x = _n_min_x
+	clone._n_max_x = _n_max_x
+	clone._n_min_y = _n_min_y
+	clone._n_max_y = _n_max_y
+	clone._n_min_z = _n_min_z
+	clone._n_max_z = _n_max_z
+	clone._n_mass = _n_mass
+	clone._n_init_cd = _n_init_cd
+	clone._n_glass = _n_glass
+	clone._n_static = _n_static
+	clone._n_ground = _n_ground
+	clone._n_anchor = _n_anchor
+	clone._n_ground_bearing = _n_ground_bearing
+	clone._n_comp_id = _n_comp_id
+	clone._n_adj = _n_adj
+	clone._j_a = _j_a
+	clone._j_b = _j_b
+	clone._j_vert = _j_vert
+	clone._j_glass = _j_glass
+	clone._j_comp_cap = _j_comp_cap
+	clone._j_shear_cap = _j_shear_cap
+	clone._j_tension_cap = _j_tension_cap
+	clone._j_max_cant = _j_max_cant
+	clone._j_bscale = _j_bscale
+	clone._j_mx = _j_mx
+	clone._j_my = _j_my
+	clone._j_mz = _j_mz
+	clone._comp_members = _comp_members
+	clone._comp_init_supports = _comp_init_supports
+	clone._spatial_grid = _spatial_grid
+
+	# Mutable state duplicated via C++ memcpy (~0.02 ms total!)
+	clone._n_alive = _n_alive.duplicate()
+	clone._n_stress = _n_stress.duplicate()
+	clone._n_cd = _n_cd.duplicate()
+	clone._n_load = _n_load.duplicate()
+	clone._n_moment = _n_moment.duplicate()
+	clone._j_intact = _j_intact.duplicate()
+	clone._j_tension = _j_tension.duplicate()
+	clone._j_stress = _j_stress.duplicate()
+	clone._j_load = _j_load.duplicate()
+	clone._j_moment = _j_moment.duplicate()
+	return clone
+
+
+## Adopt pre-solved worker clone mutable state onto the main-thread solver (<0.05 ms!).
+func adopt_speculative_clone(spec_clone: BlockStructuralSolver, spec_result: Dictionary) -> Dictionary:
+	_n_alive = spec_clone._n_alive
+	_n_stress = spec_clone._n_stress
+	_n_cd = spec_clone._n_cd
+	_n_load = spec_clone._n_load
+	_n_moment = spec_clone._n_moment
+	_j_intact = spec_clone._j_intact
+	_j_tension = spec_clone._j_tension
+	_j_stress = spec_clone._j_stress
+	_j_load = spec_clone._j_load
+	_j_moment = spec_clone._j_moment
+
+	# Re-attach main-thread `block` references inside detached islands
+	for isl_var in spec_result.get("immediate_islands", []):
+		_rehydrate_island_blocks(isl_var as Dictionary)
+	for w_var in spec_result.get("fracture_waves", []):
+		var w: Dictionary = w_var as Dictionary
+		for isl_var in w.get("detached_islands", []):
+			_rehydrate_island_blocks(isl_var as Dictionary)
+
+	spec_result["stress_map"] = get_stress_map()
+	return spec_result
+
+
+func _rehydrate_island_blocks(island: Dictionary) -> void:
+	for b_var in island.get("blocks", []):
+		if b_var is Dictionary:
+			var bd: Dictionary = b_var as Dictionary
+			var bid: String = str(bd.get("id", ""))
+			if _id_to_idx.has(bid):
+				var idx: int = int(_id_to_idx[bid])
+				bd["block"] = _node_meta[idx]["block"]
+
+
+# =========================================================================
 # Internal Graph Construction & Calibration
 # =========================================================================
 
 func _clear() -> void:
-	_nodes.clear()
-	_joints.clear()
-	_adj.clear()
+	_node_count = 0
+	_joint_count = 0
+	_id_to_idx.clear()
+	_idx_to_id.clear()
+	_node_meta.clear()
+	_n_adj.clear()
+	_comp_members.clear()
+	_comp_init_supports.clear()
 	_spatial_grid.clear()
-	_initial_comp_id.clear()
-	_initial_comp_supports.clear()
 
 
-func _make_node(bid: String, raw: Dictionary) -> Dictionary:
+func _init_node(idx: int, bid: String, raw: Dictionary) -> void:
 	var center: Vector3 = raw.get("center", Vector3.ZERO)
 	var size: Vector3 = raw.get("size", Vector3.ONE)
 	var aabb: AABB = raw.get("aabb", AABB(center - size * 0.5, size))
@@ -481,736 +696,791 @@ func _make_node(bid: String, raw: Dictionary) -> Dictionary:
 		and (aabb.position.y <= _ground_y + GROUND_ANCHOR_TOLERANCE)
 	)
 	var is_base: bool = is_static_anchor or is_ground_supported
-
 	var color: Color = raw.get("color", BlockMaterials.get_color(mat))
-	return {
-		"id": bid,
-		"center": center,
+
+	_n_x[idx] = center.x
+	_n_y[idx] = center.y
+	_n_z[idx] = center.z
+	_n_min_x[idx] = aabb.position.x
+	_n_max_x[idx] = aabb.end.x
+	_n_min_y[idx] = aabb.position.y
+	_n_max_y[idx] = aabb.end.y
+	_n_min_z[idx] = aabb.position.z
+	_n_max_z[idx] = aabb.end.z
+	_n_mass[idx] = mass
+	_n_init_cd[idx] = 0.0
+	_n_glass[idx] = 1 if is_glass else 0
+	_n_static[idx] = 1 if is_static_anchor else 0
+	_n_ground[idx] = 1 if is_ground_supported else 0
+	_n_anchor[idx] = 1 if is_base else 0
+	_n_ground_bearing[idx] = 0
+	_n_comp_id[idx] = -1
+	_n_alive[idx] = 1
+	_n_stress[idx] = 0.0
+	_n_cd[idx] = 0.0
+	_n_load[idx] = 0.0
+	_n_moment[idx] = 0.0
+
+	_node_meta[idx] = {
 		"size": size,
-		"aabb": aabb,
 		"material": mat,
 		"color": color,
 		"tags": tags.duplicate(),
 		"block": blk,
 		"profile": profile,
-		"is_glass": is_glass,
-		"mass": mass,
-		"is_static_anchor": is_static_anchor,
-		"is_ground_supported": is_ground_supported,
-		"is_anchor": is_base,
-		"alive": true,
-		"stress": 0.0,
-		"load_down": 0.0,
-		"cantilever_dist": 0.0,
 		"explosion_radius": float(raw.get("explosion_radius", 5.5)),
 		"explosion_damage": float(raw.get("explosion_damage", 120.0)),
 	}
 
+	_grid_insert(idx, aabb)
 
-func _build_joints() -> void:
+
+func _build_joints(adj_lists: Array) -> void:
 	var tested: Dictionary = {}
+	var tmp_a: Array[int] = []
+	var tmp_b: Array[int] = []
+	var tmp_vert: Array[int] = []
+	var tmp_glass: Array[int] = []
+	var tmp_cc: Array[float] = []
+	var tmp_sc: Array[float] = []
+	var tmp_tc: Array[float] = []
+	var tmp_mc: Array[float] = []
+	var tmp_mx: Array[float] = []
+	var tmp_my: Array[float] = []
+	var tmp_mz: Array[float] = []
+
 	for cell_key in _spatial_grid:
 		var bucket: Array = _spatial_grid[cell_key]
 		var n := bucket.size()
 		for i in range(n):
-			var id_a: String = bucket[i]
-			var na: Dictionary = _nodes[id_a]
+			var ia: int = bucket[i]
 			for j in range(i + 1, n):
-				var id_b: String = bucket[j]
-				var pair_key: String = (id_a + "|" + id_b) if id_a < id_b else (id_b + "|" + id_a)
+				var ib: int = bucket[j]
+				var lo: int = mini(ia, ib)
+				var hi: int = maxi(ia, ib)
+				var pair_key: int = (lo << 20) | hi
 				if tested.has(pair_key):
 					continue
 				tested[pair_key] = true
 
-				var nb: Dictionary = _nodes[id_b]
-				# Two static anchors never need a structural joint between them
-				if bool(na["is_static_anchor"]) and bool(nb["is_static_anchor"]):
+				if _n_static[ia] == 1 and _n_static[ib] == 1:
 					continue
 
-				var joint := _try_make_joint(na, nb)
-				if joint.is_empty():
+				var ox: float = minf(_n_max_x[ia], _n_max_x[ib]) - maxf(_n_min_x[ia], _n_min_x[ib])
+				if ox < -JOINT_TOLERANCE:
+					continue
+				var oy: float = minf(_n_max_y[ia], _n_max_y[ib]) - maxf(_n_min_y[ia], _n_min_y[ib])
+				if oy < -JOINT_TOLERANCE:
+					continue
+				var oz: float = minf(_n_max_z[ia], _n_max_z[ib]) - maxf(_n_min_z[ia], _n_min_z[ib])
+				if oz < -JOINT_TOLERANCE:
 					continue
 
-				var jid := _joints.size()
-				joint["id"] = jid
-				_joints.append(joint)
-				(_adj[id_a] as Array).append(jid)
-				(_adj[id_b] as Array).append(jid)
+				var contact_axis := 0
+				var min_o := ox
+				if oy < min_o:
+					min_o = oy
+					contact_axis = 1
+				if oz < min_o:
+					contact_axis = 2
 
+				var p1: float = oy if contact_axis == 0 else (oz if contact_axis == 1 else ox)
+				var p2: float = oz if contact_axis == 0 else (ox if contact_axis == 1 else oy)
+				if p1 < MIN_FACE_OVERLAP or p2 < MIN_FACE_OVERLAP:
+					continue
 
-func _try_make_joint(na: Dictionary, nb: Dictionary) -> Dictionary:
-	var aa: AABB = na["aabb"]
-	var ab: AABB = nb["aabb"]
-	var amin: Vector3 = aa.position
-	var amax: Vector3 = aa.end
-	var bmin: Vector3 = ab.position
-	var bmax: Vector3 = ab.end
+				var area_factor: float = sqrt(clampf(p1 * p2, 0.18, 6.0))
+				var dx := _n_x[ib] - _n_x[ia]
+				var dy := _n_y[ib] - _n_y[ia]
+				var dz := _n_z[ib] - _n_z[ia]
+				var dlen := sqrt(dx * dx + dy * dy + dz * dz)
+				var ay: float = absf(dy / dlen) if dlen > 0.0001 else 1.0
+				var is_vertical: bool = (contact_axis == 1) or (ay >= 0.62)
 
-	var ox: float = minf(amax.x, bmax.x) - maxf(amin.x, bmin.x)
-	var oy: float = minf(amax.y, bmax.y) - maxf(amin.y, bmin.y)
-	var oz: float = minf(amax.z, bmax.z) - maxf(amin.z, bmin.z)
+				var pa: Dictionary = _node_meta[ia]["profile"]
+				var pb: Dictionary = _node_meta[ib]["profile"]
+				var is_glass: bool = (_n_glass[ia] == 1) or (_n_glass[ib] == 1)
 
-	# Reject if separated beyond tolerance on any axis
-	if ox < -JOINT_TOLERANCE or oy < -JOINT_TOLERANCE or oz < -JOINT_TOLERANCE:
-		return {}
+				var comp_cap: float
+				var shear_cap: float
+				var tension_cap: float
+				var max_cant: float
+				if _n_static[ia] == 1:
+					comp_cap = float(pb["compression_cap"]) * area_factor
+					shear_cap = float(pb["shear_cap"]) * area_factor
+					tension_cap = float(pb.get("tension_cap", pb["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
+					max_cant = float(pb["max_cantilever_m"])
+				elif _n_static[ib] == 1:
+					comp_cap = float(pa["compression_cap"]) * area_factor
+					shear_cap = float(pa["shear_cap"]) * area_factor
+					tension_cap = float(pa.get("tension_cap", pa["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
+					max_cant = float(pa["max_cantilever_m"])
+				else:
+					comp_cap = minf(float(pa["compression_cap"]), float(pb["compression_cap"])) * area_factor
+					shear_cap = minf(float(pa["shear_cap"]), float(pb["shear_cap"])) * area_factor
+					tension_cap = minf(float(pa.get("tension_cap", pa["shear_cap"])), float(pb.get("tension_cap", pb["shear_cap"]))) * area_factor * TENSION_STRENGTH_FACTOR
+					max_cant = minf(float(pa["max_cantilever_m"]), float(pb["max_cantilever_m"]))
 
-	# Identify contact normal axis (smallest overlap) and require meaningful
-	# overlap on the two perpendicular axes so corner-only touches do not bridge.
-	var overlaps := [ox, oy, oz]
-	var contact_axis := 0
-	if overlaps[1] < overlaps[contact_axis]:
-		contact_axis = 1
-	if overlaps[2] < overlaps[contact_axis]:
-		contact_axis = 2
+				var jid := tmp_a.size()
+				tmp_a.append(ia)
+				tmp_b.append(ib)
+				tmp_vert.append(1 if is_vertical else 0)
+				tmp_glass.append(1 if is_glass else 0)
+				tmp_cc.append(maxf(comp_cap, 0.1))
+				tmp_sc.append(maxf(shear_cap, 0.1))
+				tmp_tc.append(maxf(tension_cap, 0.5))
+				tmp_mc.append(maxf(max_cant, 0.1))
+				tmp_mx.append(0.5 * (maxf(_n_min_x[ia], _n_min_x[ib]) + minf(_n_max_x[ia], _n_max_x[ib])))
+				tmp_my.append(0.5 * (maxf(_n_min_y[ia], _n_min_y[ib]) + minf(_n_max_y[ia], _n_max_y[ib])))
+				tmp_mz.append(0.5 * (maxf(_n_min_z[ia], _n_min_z[ib]) + minf(_n_max_z[ia], _n_max_z[ib])))
+				(adj_lists[ia] as Array).append(jid)
+				(adj_lists[ib] as Array).append(jid)
 
-	var p1: int = (contact_axis + 1) % 3
-	var p2: int = (contact_axis + 2) % 3
-	if overlaps[p1] < MIN_FACE_OVERLAP or overlaps[p2] < MIN_FACE_OVERLAP:
-		return {}
+	_joint_count = tmp_a.size()
+	_j_a = PackedInt32Array(tmp_a)
+	_j_b = PackedInt32Array(tmp_b)
+	_j_vert = PackedByteArray(tmp_vert)
+	_j_glass = PackedByteArray(tmp_glass)
+	_j_comp_cap = PackedFloat32Array(tmp_cc)
+	_j_shear_cap = PackedFloat32Array(tmp_sc)
+	_j_tension_cap = PackedFloat32Array(tmp_tc)
+	_j_max_cant = PackedFloat32Array(tmp_mc)
+	_j_mx = PackedFloat32Array(tmp_mx)
+	_j_my = PackedFloat32Array(tmp_my)
+	_j_mz = PackedFloat32Array(tmp_mz)
 
-	# Contact face must actually be near-touching (or lightly overlapping) along contact_axis
-	var contact_area: float = clampf(overlaps[p1] * overlaps[p2], 0.18, 6.0)
-	var area_factor: float = sqrt(contact_area)
-
-	var ca: Vector3 = na["center"]
-	var cb: Vector3 = nb["center"]
-	var delta: Vector3 = cb - ca
-	var axis_dir: Vector3 = delta.normalized() if delta.length_squared() > 0.0001 else Vector3.UP
-	var is_vertical: bool = (contact_axis == 1) or (absf(axis_dir.y) >= 0.62)
-
-	var pa: Dictionary = na["profile"]
-	var pb: Dictionary = nb["profile"]
-	var is_glass: bool = bool(na["is_glass"]) or bool(nb["is_glass"])
-
-	# Static anchors have effectively infinite capacity, so the destructible side governs
-	var comp_cap: float
-	var shear_cap: float
-	var tension_cap: float
-	var max_cant: float
-	if bool(na["is_static_anchor"]):
-		comp_cap = float(pb["compression_cap"]) * area_factor
-		shear_cap = float(pb["shear_cap"]) * area_factor
-		tension_cap = float(pb.get("tension_cap", pb["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
-		max_cant = float(pb["max_cantilever_m"])
-	elif bool(nb["is_static_anchor"]):
-		comp_cap = float(pa["compression_cap"]) * area_factor
-		shear_cap = float(pa["shear_cap"]) * area_factor
-		tension_cap = float(pa.get("tension_cap", pa["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
-		max_cant = float(pa["max_cantilever_m"])
-	else:
-		comp_cap = minf(float(pa["compression_cap"]), float(pb["compression_cap"])) * area_factor
-		shear_cap = minf(float(pa["shear_cap"]), float(pb["shear_cap"])) * area_factor
-		tension_cap = minf(float(pa.get("tension_cap", pa["shear_cap"])), float(pb.get("tension_cap", pb["shear_cap"]))) * area_factor * TENSION_STRENGTH_FACTOR
-		max_cant = minf(float(pa["max_cantilever_m"]), float(pb["max_cantilever_m"]))
-
-	var midpoint := Vector3(
-		0.5 * (maxf(amin.x, bmin.x) + minf(amax.x, bmax.x)),
-		0.5 * (maxf(amin.y, bmin.y) + minf(amax.y, bmax.y)),
-		0.5 * (maxf(amin.z, bmin.z) + minf(amax.z, bmax.z))
-	)
-
-	return {
-		"id": -1,
-		"a": na["id"],
-		"b": nb["id"],
-		"axis_dir": axis_dir,
-		"is_vertical": is_vertical,
-		"contact_area": contact_area,
-		"compression_cap": comp_cap,
-		"shear_cap": shear_cap,
-		"tension_cap": maxf(tension_cap, 0.5),
-		"max_cantilever_m": max_cant,
-		"is_glass": is_glass,
-		"midpoint": midpoint,
-		"intact": true,
-		"in_tension": false,
-		"stress_ratio": 0.0,
-		"carried_load": 0.0,
-		"carried_moment": 0.0,
-		"baseline_scale": 1.0,
-	}
+	_j_bscale.resize(_joint_count)
+	_j_bscale.fill(1.0)
+	_j_intact.resize(_joint_count)
+	_j_intact.fill(1)
+	_j_tension.resize(_joint_count)
+	_j_tension.fill(0)
+	_j_stress.resize(_joint_count)
+	_j_stress.fill(0.0)
+	_j_load.resize(_joint_count)
+	_j_load.fill(0.0)
+	_j_moment.resize(_joint_count)
+	_j_moment.fill(0.0)
 
 
 func _index_initial_buildings() -> void:
-	_initial_comp_id.clear()
-	_initial_comp_supports.clear()
-	var comp_counter := 0
-	for bid: String in _nodes:
-		if _initial_comp_id.has(bid):
+	_comp_members.clear()
+	_comp_init_supports.clear()
+	_n_comp_id.fill(-1)
+
+	for i in range(_node_count):
+		if _n_comp_id[i] != -1 or _n_static[i] == 1:
 			continue
-		var n: Dictionary = _nodes[bid]
-		if bool(n["is_static_anchor"]) or bool(n["is_glass"]):
-			continue
-		var cid := comp_counter
-		comp_counter += 1
-		var queue: Array[String] = [bid]
-		_initial_comp_id[bid] = cid
+		var cid := _comp_members.size()
+		var queue: Array[int] = [i]
+		_n_comp_id[i] = cid
 		var head := 0
 		var support_cnt := 0
+		var members: Array[int] = []
+		var static_touching: Dictionary = {}
+
 		while head < queue.size():
-			var cur_id: String = queue[head]
+			var cur: int = queue[head]
 			head += 1
-			var cur: Dictionary = _nodes[cur_id]
-			if _is_ground_bearing_block(cur_id):
+			members.append(cur)
+			if _n_glass[cur] == 0 and _n_ground_bearing[cur] == 1:
 				support_cnt += 1
-			for jid: int in _adj[cur_id]:
-				var j: Dictionary = _joints[jid]
-				if bool(j["is_glass"]):
+			for jid in _n_adj[cur]:
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if _n_static[nb] == 1:
+					static_touching[nb] = true
 					continue
-				var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-				if _initial_comp_id.has(nb_id):
+				if _n_comp_id[nb] != -1:
 					continue
-				var nb: Dictionary = _nodes[nb_id]
-				if bool(nb["is_static_anchor"]) or bool(nb["is_glass"]):
-					continue
-				_initial_comp_id[nb_id] = cid
-				queue.append(nb_id)
-		_initial_comp_supports[cid] = support_cnt
+				_n_comp_id[nb] = cid
+				queue.append(nb)
+
+		for s_idx in static_touching:
+			members.append(int(s_idx))
+
+		_comp_members.append(PackedInt32Array(members))
+		_comp_init_supports.append(support_cnt)
 
 
-func _is_ground_bearing_block(bid: String) -> bool:
-	var n: Dictionary = _nodes[bid]
-	if bool(n["is_static_anchor"]):
-		return false
-	if bool(n["is_ground_supported"]):
-		return true
-	var my_y: float = (n["center"] as Vector3).y
-	for jid: int in _adj[bid]:
-		var j: Dictionary = _joints[jid]
-		if not bool(j["intact"]) or not bool(j["is_vertical"]):
+func _calibrate_baseline_scales(all_mask: PackedByteArray) -> void:
+	var all_list := PackedInt32Array()
+	all_list.resize(_node_count)
+	for i in range(_node_count):
+		all_list[i] = i
+	var supported := _find_supported_mask_dense(all_list, all_mask)
+
+	for jid in range(_joint_count):
+		if _j_intact[jid] == 0:
 			continue
-		var other_id: String = j["b"] if j["a"] == bid else j["a"]
-		var other: Dictionary = _nodes[other_id]
-		if bool(other["is_static_anchor"]) and (other["center"] as Vector3).y < my_y - 0.05:
-			return true
-	return false
-
-
-func _calibrate_baseline_scales(alive_ids: Array[String]) -> void:
-	# Only calibrate joints between connected, grounded starting components so
-	# valid multi-story towers & wide bridges start at <= 0.50 resting stress,
-	# capped at MAX_BASELINE_SCALE so calibration NEVER turns slabs into titanium!
-	var alive_set: Dictionary = {}
-	for bid: String in alive_ids:
-		alive_set[bid] = true
-	var supported := _find_supported_set(alive_set)
-
-	for j: Dictionary in _joints:
-		if not bool(j["intact"]):
+		if supported[_j_a[jid]] == 0 or supported[_j_b[jid]] == 0:
 			continue
-		var a_id: String = j["a"]
-		var b_id: String = j["b"]
-		if not supported.has(a_id) or not supported.has(b_id):
-			continue
-		var raw_sr: float = float(j["stress_ratio"])
-		var is_g: bool = bool(j["is_glass"])
+		var raw_sr := _j_stress[jid]
+		var is_g := (_j_glass[jid] == 1)
 		var trigger: float = 0.42 if is_g else CALIBRATION_TRIGGER
 		var target: float = 0.38 if is_g else CALIBRATION_TARGET
 		if raw_sr > trigger:
-			j["baseline_scale"] = clampf(raw_sr / target, 1.0, MAX_BASELINE_SCALE)
+			_j_bscale[jid] = clampf(raw_sr / target, 1.0, MAX_BASELINE_SCALE)
 
 
 # =========================================================================
-# Core Stress Solver (Vertical Columns + Cantilever Dijkstra + Load Flow)
+# Core Dense Stress Solver (O(building) PackedArrays — ~1 ms per wave!)
 # =========================================================================
 
-func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: bool) -> void:
-	if alive_ids.is_empty():
+func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteArray, use_baseline_scale: bool) -> void:
+	var n_alive := alive_ids.size()
+	if n_alive == 0:
 		return
 
-	var sub_set: Dictionary = {}
-	for bid: String in alive_ids:
-		sub_set[bid] = true
+	# Reset per-solve state for nodes and incident joints
+	var touched_joints := PackedInt32Array()
+	var j_touched := PackedByteArray()
+	j_touched.resize(_joint_count)
 
-	# Reset per-solve state for nodes and incident intact joints
-	var touched_joints: Dictionary = {}
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		node["cantilever_dist"] = INF
-		node["load_down"] = float(node["mass"])
-		node["moment_down"] = 0.0
-		node["stress"] = 0.0
-		for jid: int in _adj[bid]:
-			if not touched_joints.has(jid):
-				touched_joints[jid] = true
-				var j: Dictionary = _joints[jid]
-				j["stress_ratio"] = 0.0
-				j["carried_load"] = 0.0
-				j["carried_moment"] = 0.0
-				j["in_tension"] = false
+	for k in range(n_alive):
+		var ni := alive_ids[k]
+		_n_cd[ni] = INF
+		_n_load[ni] = _n_mass[ni]
+		_n_moment[ni] = 0.0
+		_n_stress[ni] = 0.0
+		for jid in _n_adj[ni]:
+			if j_touched[jid] == 0:
+				j_touched[jid] = 1
+				touched_joints.append(jid)
+				_j_stress[jid] = 0.0
+				_j_load[jid] = 0.0
+				_j_moment[jid] = 0.0
+				_j_tension[jid] = 0
 
 	# Step A.1: Pure vertical compression chains from bases (cantilever_dist = 0)
-	var vert_queue: Array[String] = []
-	var has_vert_support: Dictionary = {}
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		if bool(node["is_anchor"]):
-			node["cantilever_dist"] = 0.0
-			has_vert_support[bid] = true
-			vert_queue.append(bid)
+	var vert_q: Array[int] = []
+	var has_vert := PackedByteArray()
+	has_vert.resize(_node_count)
+
+	for k in range(n_alive):
+		var ni := alive_ids[k]
+		if _n_anchor[ni] == 1:
+			_n_cd[ni] = 0.0
+			has_vert[ni] = 1
+			vert_q.append(ni)
 			continue
-		# Also treat subgraph boundary nodes connected to alive exterior nodes as anchored
-		if not bool(node["is_glass"]):
-			for jid: int in _adj[bid]:
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]) or bool(j["is_glass"]):
+		if _n_glass[ni] == 0:
+			for jid in _n_adj[ni]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 					continue
-				var other_id: String = j["b"] if j["a"] == bid else j["a"]
-				if not sub_set.has(other_id) and bool(_nodes[other_id]["alive"]):
-					node["cantilever_dist"] = 0.0
-					has_vert_support[bid] = true
-					vert_queue.append(bid)
+				var other := _j_b[jid] if _j_a[jid] == ni else _j_a[jid]
+				if scope_mask[other] == 0 and _n_alive[other] == 1:
+					_n_cd[ni] = 0.0
+					has_vert[ni] = 1
+					vert_q.append(ni)
 					break
 
 	var q_head := 0
-	while q_head < vert_queue.size():
-		var cur_id: String = vert_queue[q_head]
+	while q_head < vert_q.size():
+		var cur: int = vert_q[q_head]
 		q_head += 1
-		var cur_y: float = (_nodes[cur_id]["center"] as Vector3).y
-		for jid: int in _adj[cur_id]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]) or not bool(j["is_vertical"]):
+		var cur_y := _n_y[cur]
+		for jid in _n_adj[cur]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1 or _j_vert[jid] == 0:
 				continue
-			var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-			if not sub_set.has(nb_id) or has_vert_support.has(nb_id):
+			var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+			if scope_mask[nb] == 0 or has_vert[nb] == 1 or _n_alive[nb] == 0 or _n_glass[nb] == 1:
 				continue
-			var nb: Dictionary = _nodes[nb_id]
-			if not bool(nb["alive"]) or bool(nb["is_glass"]):
-				continue
-			if (nb["center"] as Vector3).y > cur_y + 0.05:
-				nb["cantilever_dist"] = 0.0
-				has_vert_support[nb_id] = true
-				vert_queue.append(nb_id)
+			if _n_y[nb] > cur_y + 0.05:
+				_n_cd[nb] = 0.0
+				has_vert[nb] = 1
+				vert_q.append(nb)
 
-	# Step A.2: Fast binary min-heap horizontal cantilever Dijkstra across intact non-glass joints
-	var heap_ids: Array[String] = []
-	var heap_d: PackedFloat32Array = PackedFloat32Array()
-	for bid: String in has_vert_support:
-		_heap_push(heap_ids, heap_d, bid, 0.0)
+	# Step A.2: Fast binary min-heap Dijkstra (integer node indices only!)
+	var heap_idx := PackedInt32Array()
+	var heap_d := PackedFloat32Array()
+	for ni in vert_q:
+		_heap_push_i(heap_idx, heap_d, ni, 0.0)
 
-	var settled: Dictionary = {}
-	while not heap_ids.is_empty():
-		var cur_id: String = _heap_pop(heap_ids, heap_d)
-		if settled.has(cur_id):
+	var settled := PackedByteArray()
+	settled.resize(_node_count)
+	while not heap_idx.is_empty():
+		var cur := _heap_pop_i(heap_idx, heap_d)
+		if settled[cur] == 1:
 			continue
-		settled[cur_id] = true
-		var cur_node: Dictionary = _nodes[cur_id]
-		var cur_pos: Vector3 = cur_node["center"]
-		var cur_dist: float = float(cur_node["cantilever_dist"])
+		settled[cur] = 1
+		var cx := _n_x[cur]
+		var cy := _n_y[cur]
+		var cz := _n_z[cur]
+		var cur_d := _n_cd[cur]
 
-		for jid: int in _adj[cur_id]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]):
+		for jid in _n_adj[cur]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 				continue
-			var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-			if not sub_set.has(nb_id) or settled.has(nb_id):
+			var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+			if scope_mask[nb] == 0 or settled[nb] == 1 or _n_alive[nb] == 0 or _n_glass[nb] == 1:
 				continue
-			var nb: Dictionary = _nodes[nb_id]
-			if not bool(nb["alive"]) or bool(nb["is_glass"]):
-				continue
-			var nb_pos: Vector3 = nb["center"]
 			var step: float
-			if bool(j["is_vertical"]):
-				# Stacking directly above a cantilevered slab preserves its lever arm;
-				# hanging below adds penalty step so hanging blocks cannot disguise as supported columns.
-				step = 0.0 if nb_pos.y > cur_pos.y + 0.05 else 0.45
+			if _j_vert[jid] == 1:
+				step = 0.0 if _n_y[nb] > cy + 0.05 else 0.45
 			else:
-				var h_dist := Vector2(nb_pos.x - cur_pos.x, nb_pos.z - cur_pos.z).length()
-				step = maxf(h_dist, 0.25)
-			var cand_d: float = cur_dist + step
-			if cand_d < float(nb["cantilever_dist"]) - 0.0001:
-				nb["cantilever_dist"] = cand_d
-				_heap_push(heap_ids, heap_d, nb_id, cand_d)
+				var ddx := _n_x[nb] - cx
+				var ddz := _n_z[nb] - cz
+				step = maxf(sqrt(ddx * ddx + ddz * ddz), 0.25)
+			var cand_d := cur_d + step
+			if cand_d < _n_cd[nb] - 0.0001:
+				_n_cd[nb] = cand_d
+				_heap_push_i(heap_idx, heap_d, nb, cand_d)
 
-	# Step B.0: Bottom-up tension pass for hanging blocks (e.g. pillars dangling beneath a ceiling slab).
-	# Concrete/masonry has very low tensile strength: hanging weight flows UP into overhead joints
-	# and snaps in tension instead of hovering as green stalactites!
-	var hang_order: Array[String] = []
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		if bool(node["is_static_anchor"]) or bool(node["is_ground_supported"]) or bool(node["is_glass"]):
+	# Step B.0: Bottom-up tension pass for hanging blocks (kills floating green stalactites!)
+	var dyn_nodes: Array[int] = []
+	for k in range(n_alive):
+		var ni := alive_ids[k]
+		if _n_static[ni] == 1 or _n_ground[ni] == 1 or _n_glass[ni] == 1:
 			continue
-		hang_order.append(bid)
+		dyn_nodes.append(ni)
 
-	hang_order.sort_custom(func(a_id: String, b_id: String) -> bool:
-		return (_nodes[a_id]["center"] as Vector3).y < (_nodes[b_id]["center"] as Vector3).y
-	)
-
-	var hanging_set: Dictionary = {}
-	for bid: String in hang_order:
-		var node: Dictionary = _nodes[bid]
-		var my_y: float = (node["center"] as Vector3).y
-		var my_cd: float = float(node["cantilever_dist"])
-		var has_down_or_side := false
-		var up_joints: Array[Dictionary] = []
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]):
-				continue
-			var other_id: String = j["b"] if j["a"] == bid else j["a"]
-			var other: Dictionary = _nodes[other_id]
-			if not bool(other["alive"]):
-				continue
-			var other_cd: float = float(other["cantilever_dist"]) if sub_set.has(other_id) else 0.0
-			var other_y: float = (other["center"] as Vector3).y
-			if bool(j["is_vertical"]) and other_y < my_y - 0.05 and other_cd <= my_cd + 0.05:
-				has_down_or_side = true
-				break
-			elif not bool(j["is_vertical"]) and other_cd < my_cd - 0.05:
-				has_down_or_side = true
-				break
-			elif bool(j["is_vertical"]) and other_y > my_y + 0.05 and other_cd < my_cd - 0.05:
-				up_joints.append({"jid": jid, "other_id": other_id, "weight": maxf(float(j.get("tension_cap", 4.0)), 0.5)})
-
-		if has_down_or_side or up_joints.is_empty():
-			continue
-
-		hanging_set[bid] = true
-		var my_hang_load: float = float(node["load_down"])
-		var tw := 0.0
-		for u: Dictionary in up_joints:
-			tw += float(u["weight"])
-		for u: Dictionary in up_joints:
-			var frac: float = float(u["weight"]) / maxf(tw, 0.01)
-			var share: float = my_hang_load * frac
-			var jid: int = int(u["jid"])
-			var other_id: String = u["other_id"]
-			var j: Dictionary = _joints[jid]
-			j["carried_load"] = float(j["carried_load"]) + share
-			j["in_tension"] = true
-			if sub_set.has(other_id) and not bool(_nodes[other_id]["is_static_anchor"]):
-				_nodes[other_id]["load_down"] = float(_nodes[other_id]["load_down"]) + share
-			# Tension stress is UNSCALED by baseline_scale — hanging masonry snaps immediately!
-			var t_cap: float = maxf(float(j.get("tension_cap", 4.0)), 0.5)
-			var t_sr: float = float(j["carried_load"]) / t_cap
-			if t_sr > float(j["stress_ratio"]):
-				j["stress_ratio"] = t_sr
-
-	# Step B: Top-down load flow (sort descending Y, then descending cantilever_dist
-	# so outer cantilever tips accumulate shear & bending moment inward!)
-	var flow_order: Array[String] = []
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		if bool(node["is_static_anchor"]) or bool(node["is_ground_supported"]):
-			continue
-		flow_order.append(bid)
-
-	flow_order.sort_custom(func(a_id: String, b_id: String) -> bool:
-		var na: Dictionary = _nodes[a_id]
-		var nb: Dictionary = _nodes[b_id]
-		var ya: int = int(round((na["center"] as Vector3).y * 4.0))
-		var yb: int = int(round((nb["center"] as Vector3).y * 4.0))
+	# Sort ascending Y once, then iterate forward for bottom-up tension & reverse for top-down flow!
+	var n_y_ref := _n_y
+	var n_cd_ref := _n_cd
+	dyn_nodes.sort_custom(func(a: int, b: int) -> bool:
+		var ya: int = int(roundf(n_y_ref[a] * 4.0))
+		var yb: int = int(roundf(n_y_ref[b] * 4.0))
 		if ya != yb:
-			return ya > yb
-		var da: float = float(na["cantilever_dist"])
-		var db: float = float(nb["cantilever_dist"])
-		if da == INF and db == INF:
-			return a_id < b_id
-		if da == INF:
-			return true
-		if db == INF:
-			return false
-		return da > db
+			return ya < yb
+		return n_cd_ref[a] < n_cd_ref[b]
 	)
 
-	for bid: String in flow_order:
-		var node: Dictionary = _nodes[bid]
-		if bool(node["is_glass"]) or hanging_set.has(bid):
+	var hanging := PackedByteArray()
+	hanging.resize(_node_count)
+	var up_jids := PackedInt32Array()
+	var up_others := PackedInt32Array()
+	var up_w := PackedFloat32Array()
+
+	for ni in dyn_nodes:
+		var my_y := _n_y[ni]
+		var my_cd := _n_cd[ni]
+		var has_support := false
+		up_jids.clear()
+		up_others.clear()
+		up_w.clear()
+
+		for jid in _n_adj[ni]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+				continue
+			var other := _j_b[jid] if _j_a[jid] == ni else _j_a[jid]
+			if _n_alive[other] == 0:
+				continue
+			var other_cd: float = _n_cd[other] if scope_mask[other] == 1 else 0.0
+			var other_y := _n_y[other]
+			if _j_vert[jid] == 1 and other_y < my_y - 0.05 and other_cd <= my_cd + 0.05:
+				has_support = true
+				break
+			elif _j_vert[jid] == 0 and other_cd < my_cd - 0.05:
+				has_support = true
+				break
+			elif _j_vert[jid] == 1 and other_y > my_y + 0.05 and other_cd < my_cd - 0.05:
+				up_jids.append(jid)
+				up_others.append(other)
+				up_w.append(_j_tension_cap[jid])
+
+		if has_support or up_jids.is_empty():
 			continue
-		var my_y: float = (node["center"] as Vector3).y
-		var my_cd: float = float(node["cantilever_dist"])
-		var my_load: float = float(node["load_down"])
 
-		var vert_supports: Array[Dictionary] = []
-		var horiz_supports: Array[Dictionary] = []
+		hanging[ni] = 1
+		var my_hload := _n_load[ni]
+		var tw := 0.0
+		for u in range(up_w.size()):
+			tw += up_w[u]
+		var inv_tw := 1.0 / maxf(tw, 0.01)
+		for u in range(up_jids.size()):
+			var jid := up_jids[u]
+			var other := up_others[u]
+			var share := my_hload * (up_w[u] * inv_tw)
+			_j_load[jid] += share
+			_j_tension[jid] = 1
+			if scope_mask[other] == 1 and _n_static[other] == 0:
+				_n_load[other] += share
+			var t_sr := _j_load[jid] / _j_tension_cap[jid]
+			if t_sr > _j_stress[jid]:
+				_j_stress[jid] = t_sr
 
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]):
+	# Step B.1: Top-down load flow (reverse of dyn_nodes == descending Y, descending cantilever_dist!)
+	var v_jids := PackedInt32Array()
+	var v_others := PackedInt32Array()
+	var v_w := PackedFloat32Array()
+	var h_jids := PackedInt32Array()
+	var h_others := PackedInt32Array()
+	var h_w := PackedFloat32Array()
+
+	for rev_i in range(dyn_nodes.size() - 1, -1, -1):
+		var ni: int = dyn_nodes[rev_i]
+		if hanging[ni] == 1:
+			continue
+		var my_y := _n_y[ni]
+		var my_cd := _n_cd[ni]
+		var my_load := _n_load[ni]
+		var my_moment := _n_moment[ni]
+		var my_x := _n_x[ni]
+		var my_z := _n_z[ni]
+
+		v_jids.clear()
+		v_others.clear()
+		v_w.clear()
+		h_jids.clear()
+		h_others.clear()
+		h_w.clear()
+
+		for jid in _n_adj[ni]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 				continue
-			var other_id: String = j["b"] if j["a"] == bid else j["a"]
-			var other: Dictionary = _nodes[other_id]
-			if not bool(other["alive"]):
+			var other := _j_b[jid] if _j_a[jid] == ni else _j_a[jid]
+			if _n_alive[other] == 0:
 				continue
-			var other_cd: float = float(other["cantilever_dist"]) if sub_set.has(other_id) else 0.0
-			var other_y: float = (other["center"] as Vector3).y
+			var other_cd: float = _n_cd[other] if scope_mask[other] == 1 else 0.0
+			var other_y := _n_y[other]
+			if _j_vert[jid] == 1 and other_y < my_y - 0.05 and other_cd <= my_cd + 0.05:
+				v_jids.append(jid)
+				v_others.append(other)
+				v_w.append(_j_comp_cap[jid])
+			elif _j_vert[jid] == 0 and other_cd < my_cd - 0.05:
+				h_jids.append(jid)
+				h_others.append(other)
+				h_w.append(_j_shear_cap[jid])
 
-			if bool(j["is_vertical"]) and other_y < my_y - 0.05 and other_cd <= my_cd + 0.05:
-				vert_supports.append({"jid": jid, "other_id": other_id, "weight": float(j["compression_cap"]), "is_vert": true})
-			elif not bool(j["is_vertical"]) and other_cd < my_cd - 0.05:
-				horiz_supports.append({"jid": jid, "other_id": other_id, "weight": float(j["shear_cap"]), "is_vert": false})
-
-		var chosen: Array[Dictionary] = []
-		if my_cd <= 0.01 and not vert_supports.is_empty():
-			# On a pure vertical column: transfer straight down in compression
-			chosen = vert_supports
-		elif not vert_supports.is_empty() and not horiz_supports.is_empty():
-			# Cantilevered upper wall/slab resting on a lower cantilevered slab AND
-			# bonded horizontally toward the column: share load between both paths
-			for vs: Dictionary in vert_supports:
-				chosen.append({"jid": vs["jid"], "other_id": vs["other_id"], "weight": float(vs["weight"]) * 0.55, "is_vert": true})
-			for hs: Dictionary in horiz_supports:
-				chosen.append(hs)
-		elif not vert_supports.is_empty():
-			chosen = vert_supports
+		var use_v := false
+		var use_h := false
+		var v_scale := 1.0
+		if my_cd <= 0.01 and not v_jids.is_empty():
+			use_v = true
+		elif not v_jids.is_empty() and not h_jids.is_empty():
+			use_v = true
+			use_h = true
+			v_scale = 0.55
+		elif not v_jids.is_empty():
+			use_v = true
+		elif not h_jids.is_empty():
+			use_h = true
 		else:
-			chosen = horiz_supports
-
-		if chosen.is_empty():
 			continue
 
 		var total_w := 0.0
-		for s: Dictionary in chosen:
-			total_w += maxf(float(s["weight"]), 0.01)
+		if use_v:
+			for k in range(v_w.size()):
+				total_w += v_w[k] * v_scale
+		if use_h:
+			for k in range(h_w.size()):
+				total_w += h_w[k]
+		var inv_tw := 1.0 / maxf(total_w, 0.01)
 
-		var my_moment: float = float(node["moment_down"])
-		var my_pos: Vector3 = node["center"]
+		if use_v:
+			for k in range(v_jids.size()):
+				var frac := (v_w[k] * v_scale) * inv_tw
+				var share := my_load * frac
+				var jid := v_jids[k]
+				var other := v_others[k]
+				_j_load[jid] += share
+				_j_moment[jid] += my_moment * frac
+				if scope_mask[other] == 1 and _n_static[other] == 0 and _n_ground[other] == 0:
+					_n_load[other] += share
+				var sc: float = _j_bscale[jid] if use_baseline_scale else 1.0
+				var sr := (_j_load[jid] / _j_comp_cap[jid]) / sc
+				if sr > _j_stress[jid]:
+					_j_stress[jid] = sr
 
-		for s: Dictionary in chosen:
-			var frac: float = maxf(float(s["weight"]), 0.01) / total_w
-			var share: float = my_load * frac
-			var jid: int = int(s["jid"])
-			var other_id: String = s["other_id"]
-			var j: Dictionary = _joints[jid]
-			j["carried_load"] = float(j["carried_load"]) + share
-
-			var other: Dictionary = _nodes[other_id]
-			var other_pos: Vector3 = other["center"]
-			var step_h: float = maxf(Vector2(my_pos.x - other_pos.x, my_pos.z - other_pos.z).length(), 0.35)
-			var transferred_moment: float = my_moment * frac + (0.0 if bool(s["is_vert"]) else share * step_h)
-			j["carried_moment"] = float(j["carried_moment"]) + transferred_moment
-
-			if sub_set.has(other_id) and not bool(other["is_static_anchor"]) and not bool(other["is_ground_supported"]):
-				other["load_down"] = float(other["load_down"]) + share
-				if not bool(s["is_vert"]):
-					other["moment_down"] = float(other["moment_down"]) + transferred_moment
-
-			var carried: float = float(j["carried_load"])
-			var carried_m: float = float(j["carried_moment"])
-			var scale: float = clampf(float(j["baseline_scale"]), 1.0, MAX_BASELINE_SCALE) if use_baseline_scale else 1.0
-			var sr: float
-			if bool(s["is_vert"]):
-				sr = (carried / maxf(float(j["compression_cap"]), 0.1)) / scale
-			else:
-				var lever: float = 1.0 + maxf(my_cd, 0.5) * 0.45
-				var load_sr: float = ((carried * lever + carried_m * 0.90) / maxf(float(j["shear_cap"]), 0.1)) / scale
-				# Unscaled overhang limit: only kicks in when a block's cantilever
-				# distance ACTUALLY GREW past its intact resting span (lost a support!),
-				# so wide intact bridges/arches stay stable at rest while losing a pier
-				# immediately triggers an unscaled overhang fracture!
-				var init_cd: float = float(node.get("init_cantilever_dist", 0.0))
-				var max_c: float = maxf(float(j["max_cantilever_m"]), 0.1)
-				var cant_sr: float = 0.0
+		if use_h:
+			var init_cd := _n_init_cd[ni]
+			var lever := 1.0 + maxf(my_cd, 0.5) * 0.45
+			for k in range(h_jids.size()):
+				var frac := h_w[k] * inv_tw
+				var share := my_load * frac
+				var jid := h_jids[k]
+				var other := h_others[k]
+				_j_load[jid] += share
+				var ddx := my_x - _n_x[other]
+				var ddz := my_z - _n_z[other]
+				var step_h := maxf(sqrt(ddx * ddx + ddz * ddz), 0.35)
+				var tm := my_moment * frac + share * step_h
+				_j_moment[jid] += tm
+				if scope_mask[other] == 1 and _n_static[other] == 0 and _n_ground[other] == 0:
+					_n_load[other] += share
+					_n_moment[other] += tm
+				var sc: float = _j_bscale[jid] if use_baseline_scale else 1.0
+				var load_sr := ((_j_load[jid] * lever + _j_moment[jid] * 0.90) / _j_shear_cap[jid]) / sc
+				var max_c := _j_max_cant[jid]
+				var cant_sr := 0.0
 				if use_baseline_scale and my_cd > init_cd + 0.45:
-					var eff_limit: float = maxf(max_c, init_cd + 0.45)
-					cant_sr = my_cd / eff_limit
+					cant_sr = my_cd / maxf(max_c, init_cd + 0.45)
 				elif not use_baseline_scale and my_cd > max_c:
 					cant_sr = my_cd / max_c
-				sr = maxf(load_sr, cant_sr)
-			if sr > float(j["stress_ratio"]):
-				j["stress_ratio"] = sr
+				var sr := maxf(load_sr, cant_sr)
+				if sr > _j_stress[jid]:
+					_j_stress[jid] = sr
 
-	# Update node stress from incident intact joints (and propagate stress to glass joints)
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		if bool(node["is_glass"]):
+	# Update non-glass node stress from incident intact joints
+	for k in range(n_alive):
+		var ni := alive_ids[k]
+		if _n_glass[ni] == 1:
 			continue
 		var max_s := 0.0
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]):
+		for jid in _n_adj[ni]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 				continue
-			var sr: float = float(j["stress_ratio"])
+			var sr := _j_stress[jid]
 			if sr > max_s:
 				max_s = sr
-		node["stress"] = clampf(max_s, 0.0, 2.0)
+		_n_stress[ni] = clampf(max_s, 0.0, 2.0)
 
-	# Glass panes shatter when their framing blocks experience severe strain (>0.85)
-	for jid_var in touched_joints:
-		var jid: int = int(jid_var)
-		var j: Dictionary = _joints[jid]
-		if not bool(j["intact"]) or not bool(j["is_glass"]):
+	# Glass panes shatter when framing blocks experience severe strain
+	for jid in touched_joints:
+		if _j_intact[jid] == 0 or _j_glass[jid] == 0:
 			continue
-		var na: Dictionary = _nodes[j["a"]]
-		var nb: Dictionary = _nodes[j["b"]]
-		var frame_stress: float = maxf(
-			0.0 if bool(na["is_glass"]) else float(na["stress"]),
-			0.0 if bool(nb["is_glass"]) else float(nb["stress"])
-		)
-		var raw_g: float = frame_stress * 0.95
-		var scale_g: float = float(j["baseline_scale"]) if use_baseline_scale else 1.0
-		j["stress_ratio"] = raw_g / maxf(scale_g, 1.0)
+		var ia := _j_a[jid]
+		var ib := _j_b[jid]
+		var frame_s := maxf(0.0 if _n_glass[ia] == 1 else _n_stress[ia], 0.0 if _n_glass[ib] == 1 else _n_stress[ib])
+		var sc: float = _j_bscale[jid] if use_baseline_scale else 1.0
+		_j_stress[jid] = (frame_s * 0.95) / sc
 
-	for bid: String in alive_ids:
-		var node: Dictionary = _nodes[bid]
-		if not bool(node["is_glass"]):
+	for k in range(n_alive):
+		var ni := alive_ids[k]
+		if _n_glass[ni] == 0:
 			continue
 		var max_gs := 0.0
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]):
+		for jid in _n_adj[ni]:
+			if _j_intact[jid] == 0:
 				continue
-			max_gs = maxf(max_gs, float(j["stress_ratio"]))
-		node["stress"] = clampf(max_gs, 0.0, 2.0)
+			max_gs = maxf(max_gs, _j_stress[jid])
+		_n_stress[ni] = clampf(max_gs, 0.0, 2.0)
 
 
 # =========================================================================
-# Disconnected Component Extraction, Splitting & Island Physics
+# Center-of-Mass / Support-Footprint Overturning Instability Check
 # =========================================================================
 
-## Return set of all alive node IDs in `scope_set` that have a valid non-glass
-## structural path to a base (or to an alive exterior boundary node), plus any
-## glass nodes attached to those supported non-glass nodes.
-func _find_supported_set(scope_set: Dictionary) -> Dictionary:
-	var supported: Dictionary = {}
-	var queue: Array[String] = []
+func _find_overturning_joints_dense(alive_sub: PackedInt32Array) -> PackedInt32Array:
+	var visited := PackedByteArray()
+	visited.resize(_node_count)
+	var snap_seen := PackedByteArray()
+	snap_seen.resize(_joint_count)
+	var snap_jids := PackedInt32Array()
 
-	for bid: String in scope_set:
-		var node: Dictionary = _nodes[bid]
-		if not bool(node["alive"]):
+	for k in range(alive_sub.size()):
+		var start := alive_sub[k]
+		if visited[start] == 1 or _n_alive[start] == 0 or _n_static[start] == 1 or _n_glass[start] == 1:
 			continue
-		if bool(node["is_anchor"]):
-			supported[bid] = true
-			queue.append(bid)
-			continue
-		if not bool(node["is_glass"]):
-			for jid: int in _adj[bid]:
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]) or bool(j["is_glass"]):
+
+		var comp: Array[int] = [start]
+		visited[start] = 1
+		var head := 0
+		var orig_cid := _n_comp_id[start]
+		while head < comp.size():
+			var cur: int = comp[head]
+			head += 1
+			for jid in _n_adj[cur]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 					continue
-				var other_id: String = j["b"] if j["a"] == bid else j["a"]
-				if not scope_set.has(other_id) and bool(_nodes[other_id]["alive"]):
-					supported[bid] = true
-					queue.append(bid)
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if visited[nb] == 1 or _n_alive[nb] == 0 or _n_static[nb] == 1 or _n_glass[nb] == 1:
+					continue
+				visited[nb] = 1
+				comp.append(nb)
+
+		if comp.size() < 8:
+			continue
+
+		var min_sx := INF
+		var max_sx := -INF
+		var min_sz := INF
+		var max_sz := -INF
+		var support_blocks: Array[int] = []
+		var elev_mass := 0.0
+		var com_x := 0.0
+		var com_z := 0.0
+		var max_y := -INF
+
+		for ci in comp:
+			max_y = maxf(max_y, _n_max_y[ci])
+			if _n_ground_bearing[ci] == 1:
+				support_blocks.append(ci)
+				min_sx = minf(min_sx, _n_min_x[ci])
+				max_sx = maxf(max_sx, _n_max_x[ci])
+				min_sz = minf(min_sz, _n_min_z[ci])
+				max_sz = maxf(max_sz, _n_max_z[ci])
+			if _n_y[ci] > _ground_y + 1.5:
+				var m := _n_mass[ci]
+				elev_mass += m
+				com_x += _n_x[ci] * m
+				com_z += _n_z[ci] * m
+
+		if support_blocks.is_empty() or elev_mass <= 1.0 or (max_y - _ground_y) < 3.0:
+			continue
+
+		com_x /= elev_mass
+		com_z /= elev_mass
+
+		var com_outside: bool = (
+			com_x < min_sx - FOOTING_MARGIN
+			or com_x > max_sx + FOOTING_MARGIN
+			or com_z < min_sz - FOOTING_MARGIN
+			or com_z > max_sz + FOOTING_MARGIN
+		)
+		var orig_supports: int = _comp_init_supports[orig_cid] if (orig_cid >= 0 and orig_cid < _comp_init_supports.size()) else support_blocks.size()
+		var min_req: int = maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO)))
+		var support_loss: bool = (orig_supports >= 4) and (support_blocks.size() < min_req)
+
+		if not com_outside and not support_loss:
+			continue
+
+		for sbi in support_blocks:
+			var sy := _n_y[sbi]
+			for jid in _n_adj[sbi]:
+				if snap_seen[jid] == 1 or _j_intact[jid] == 0:
+					continue
+				var other := _j_b[jid] if _j_a[jid] == sbi else _j_a[jid]
+				if _n_static[other] == 1:
+					continue
+				if _n_y[other] > sy + 0.05 or _j_vert[jid] == 0:
+					snap_seen[jid] = 1
+					snap_jids.append(jid)
+
+	return snap_jids
+
+
+# =========================================================================
+# Disconnected Components, Splitting & Island Construction (Dense)
+# =========================================================================
+
+func _find_supported_mask_dense(scope_list: PackedInt32Array, scope_mask: PackedByteArray) -> PackedByteArray:
+	var supported := PackedByteArray()
+	supported.resize(_node_count)
+	var queue: Array[int] = []
+
+	for ni in scope_list:
+		if scope_mask[ni] == 0 or _n_alive[ni] == 0:
+			continue
+		if _n_anchor[ni] == 1:
+			supported[ni] = 1
+			queue.append(ni)
+			continue
+		if _n_glass[ni] == 0:
+			for jid in _n_adj[ni]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+					continue
+				var other := _j_b[jid] if _j_a[jid] == ni else _j_a[jid]
+				if scope_mask[other] == 0 and _n_alive[other] == 1:
+					supported[ni] = 1
+					queue.append(ni)
 					break
 
-	# BFS across intact non-glass joints
 	var head := 0
 	while head < queue.size():
-		var cur_id: String = queue[head]
+		var cur: int = queue[head]
 		head += 1
-		for jid: int in _adj[cur_id]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or bool(j["is_glass"]):
+		for jid in _n_adj[cur]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
 				continue
-			var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-			if not scope_set.has(nb_id) or supported.has(nb_id):
+			var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+			if scope_mask[nb] == 0 or supported[nb] == 1 or _n_alive[nb] == 0 or _n_glass[nb] == 1:
 				continue
-			var nb: Dictionary = _nodes[nb_id]
-			if not bool(nb["alive"]) or bool(nb["is_glass"]):
-				continue
-			supported[nb_id] = true
-			queue.append(nb_id)
+			supported[nb] = 1
+			queue.append(nb)
 
-	# Glass blocks attached to a supported non-glass block (up to 2 hops through glass)
-	# stay attached to their window frame, but NEVER support non-glass blocks.
-	var glass_frontier: Array[String] = []
-	for bid: String in supported.keys():
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]) or not bool(j["is_glass"]):
+	# Glass attached to a supported non-glass frame (up to 2 hops)
+	var glass_frontier: Array[int] = []
+	for cur in queue:
+		for jid in _n_adj[cur]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 0:
 				continue
-			var nb_id: String = j["b"] if j["a"] == bid else j["a"]
-			if scope_set.has(nb_id) and not supported.has(nb_id) and bool(_nodes[nb_id]["alive"]) and bool(_nodes[nb_id]["is_glass"]):
-				supported[nb_id] = true
-				glass_frontier.append(nb_id)
+			var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+			if scope_mask[nb] == 1 and supported[nb] == 0 and _n_alive[nb] == 1 and _n_glass[nb] == 1:
+				supported[nb] = 1
+				glass_frontier.append(nb)
 
-	for g_id: String in glass_frontier:
-		for jid: int in _adj[g_id]:
-			var j: Dictionary = _joints[jid]
-			if not bool(j["intact"]):
+	for g in glass_frontier:
+		for jid in _n_adj[g]:
+			if _j_intact[jid] == 0:
 				continue
-			var nb_id: String = j["b"] if j["a"] == g_id else j["a"]
-			if scope_set.has(nb_id) and not supported.has(nb_id) and bool(_nodes[nb_id]["alive"]) and bool(_nodes[nb_id]["is_glass"]):
-				supported[nb_id] = true
+			var nb := _j_b[jid] if _j_a[jid] == g else _j_a[jid]
+			if scope_mask[nb] == 1 and supported[nb] == 0 and _n_alive[nb] == 1 and _n_glass[nb] == 1:
+				supported[nb] = 1
 
 	return supported
 
 
-## Return Array of connected components (each an Array[String]) of unsupported
-## alive blocks inside `scope_set`.
-func _find_disconnected_components(scope_set: Dictionary) -> Array:
-	var supported := _find_supported_set(scope_set)
-	var visited: Dictionary = {}
+func _find_disconnected_components_dense(scope_list: PackedInt32Array, scope_mask: PackedByteArray) -> Array:
+	var supported := _find_supported_mask_dense(scope_list, scope_mask)
+	var visited := PackedByteArray()
+	visited.resize(_node_count)
 	var components: Array = []
 
-	for bid: String in scope_set:
-		if supported.has(bid) or visited.has(bid):
+	for ni in scope_list:
+		if scope_mask[ni] == 0 or supported[ni] == 1 or visited[ni] == 1 or _n_alive[ni] == 0 or _n_anchor[ni] == 1:
 			continue
-		var node: Dictionary = _nodes[bid]
-		if not bool(node["alive"]) or bool(node["is_anchor"]):
-			continue
-
-		var comp: Array[String] = []
-		var queue: Array[String] = [bid]
-		visited[bid] = true
+		var comp: Array[int] = [ni]
+		visited[ni] = 1
 		var head := 0
-		while head < queue.size():
-			var cur_id: String = queue[head]
+		while head < comp.size():
+			var cur: int = comp[head]
 			head += 1
-			comp.append(cur_id)
-			for jid: int in _adj[cur_id]:
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]):
+			for jid in _n_adj[cur]:
+				if _j_intact[jid] == 0:
 					continue
-				var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-				if not scope_set.has(nb_id) or supported.has(nb_id) or visited.has(nb_id):
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if scope_mask[nb] == 0 or supported[nb] == 1 or visited[nb] == 1 or _n_alive[nb] == 0 or _n_anchor[nb] == 1:
 					continue
-				var nb: Dictionary = _nodes[nb_id]
-				if not bool(nb["alive"]) or bool(nb["is_anchor"]):
-					continue
-				visited[nb_id] = true
-				queue.append(nb_id)
-
+				visited[nb] = 1
+				comp.append(nb)
 		if not comp.is_empty():
-			components.append(comp)
+			components.append(PackedInt32Array(comp))
 
 	return components
 
 
-## Split any island larger than `max_blocks` cleanly along its longest AABB axis
-## into cohesive architectural sub-chunks.
-func _split_large_island(ids: Array, max_blocks: int) -> Array:
-	if ids.size() <= max_blocks:
-		return [ids]
+func _split_large_island_dense(indices: PackedInt32Array, max_blocks: int) -> Array:
+	if indices.size() <= max_blocks:
+		return [indices]
 
-	var min_p := Vector3(INF, INF, INF)
-	var max_p := Vector3(-INF, -INF, -INF)
-	for bid: String in ids:
-		var c: Vector3 = _nodes[bid]["center"]
-		min_p = Vector3(minf(min_p.x, c.x), minf(min_p.y, c.y), minf(min_p.z, c.z))
-		max_p = Vector3(maxf(max_p.x, c.x), maxf(max_p.y, c.y), maxf(max_p.z, c.z))
+	var min_x := INF
+	var max_x := -INF
+	var min_y := INF
+	var max_y := -INF
+	var min_z := INF
+	var max_z := -INF
+	for ni in indices:
+		min_x = minf(min_x, _n_x[ni])
+		max_x = maxf(max_x, _n_x[ni])
+		min_y = minf(min_y, _n_y[ni])
+		max_y = maxf(max_y, _n_y[ni])
+		min_z = minf(min_z, _n_z[ni])
+		max_z = maxf(max_z, _n_z[ni])
 
-	var span := max_p - min_p
-	var axis := 0
-	if span.y > span.x and span.y >= span.z:
-		axis = 1
-	elif span.z > span.x and span.z > span.y:
-		axis = 2
+	var sx := max_x - min_x
+	var sy := max_y - min_y
+	var sz := max_z - min_z
+	var axis_arr: PackedFloat32Array = _n_x
+	if sy > sx and sy >= sz:
+		axis_arr = _n_y
+	elif sz > sx and sz > sy:
+		axis_arr = _n_z
 
-	var sorted: Array[String] = []
-	for bid: String in ids:
-		sorted.append(bid)
-	sorted.sort_custom(func(a: String, b: String) -> bool:
-		return (_nodes[a]["center"] as Vector3)[axis] < (_nodes[b]["center"] as Vector3)[axis]
+	var sorted: Array[int] = []
+	for ni in indices:
+		sorted.append(ni)
+	sorted.sort_custom(func(a: int, b: int) -> bool:
+		return axis_arr[a] < axis_arr[b]
 	)
 
 	var mid := sorted.size() / 2
-	var left: Array[String] = []
-	var right: Array[String] = []
-	for i in range(sorted.size()):
-		if i < mid:
-			left.append(sorted[i])
-		else:
-			right.append(sorted[i])
+	var left := PackedInt32Array()
+	left.resize(mid)
+	for i in range(mid):
+		left[i] = sorted[i]
+	var right := PackedInt32Array()
+	right.resize(sorted.size() - mid)
+	for i in range(mid, sorted.size()):
+		right[i - mid] = sorted[i]
 
 	var out: Array = []
-	out.append_array(_split_large_island(left, max_blocks))
-	out.append_array(_split_large_island(right, max_blocks))
+	out.append_array(_split_large_island_dense(left, max_blocks))
+	out.append_array(_split_large_island_dense(right, max_blocks))
 	return out
 
 
-func _build_island_dict(chunk_ids: Array, snapped_joints: Array[Dictionary]) -> Dictionary:
+func _build_island_dict_dense(chunk_indices: PackedInt32Array, snapped_joints: Array[Dictionary]) -> Dictionary:
 	var id_set: Dictionary = {}
 	var block_ids: Array[String] = []
 	var blocks: Array[Dictionary] = []
@@ -1219,13 +1489,13 @@ func _build_island_dict(chunk_ids: Array, snapped_joints: Array[Dictionary]) -> 
 	var lowest_y := INF
 	var lowest_center := Vector3.ZERO
 
-	for bid_var in chunk_ids:
-		var bid := str(bid_var)
+	for ni in chunk_indices:
+		var bid := _idx_to_id[ni]
 		id_set[bid] = true
 		block_ids.append(bid)
-		var n: Dictionary = _nodes[bid]
-		var m: float = float(n["mass"])
-		var c: Vector3 = n["center"]
+		var m := _n_mass[ni]
+		var c := Vector3(_n_x[ni], _n_y[ni], _n_z[ni])
+		var meta: Dictionary = _node_meta[ni]
 		total_mass += m
 		weighted_com += c * m
 		if c.y < lowest_y:
@@ -1234,21 +1504,19 @@ func _build_island_dict(chunk_ids: Array, snapped_joints: Array[Dictionary]) -> 
 		blocks.append({
 			"id": bid,
 			"center": c,
-			"size": n["size"],
-			"color": n["color"],
-			"material": n["material"],
-			"tags": n["tags"],
+			"size": meta["size"],
+			"color": meta["color"],
+			"material": meta["material"],
+			"tags": meta["tags"],
 			"is_collapsed": true,
-			"block": n["block"],
+			"block": null if _is_worker_clone else meta["block"],
 			"mass": m,
-			"explosion_radius": n["explosion_radius"],
-			"explosion_damage": n["explosion_damage"],
+			"explosion_radius": meta["explosion_radius"],
+			"explosion_damage": meta["explosion_damage"],
 		})
 
 	var com: Vector3 = (weighted_com / total_mass) if total_mass > 0.001 else Vector3.ZERO
 
-	# Pivot point: mean midpoint of snapped joints connecting this island to the
-	# surviving structure; fallback to lowest-Y block edge if fully severed.
 	var pivot_sum := Vector3.ZERO
 	var pivot_cnt := 0
 	for sj: Dictionary in snapped_joints:
@@ -1270,7 +1538,6 @@ func _build_island_dict(chunk_ids: Array, snapped_joints: Array[Dictionary]) -> 
 	if raw_axis.length_squared() > 0.0001:
 		tip_axis = raw_axis.normalized()
 	else:
-		# Deterministic gentle horizontal tip axis when CoM is directly over pivot
 		var h: float = float(absi(block_ids[0].hash()) % 360) * (PI / 180.0) if not block_ids.is_empty() else 0.0
 		tip_axis = Vector3(cos(h), 0.0, sin(h)).normalized()
 
@@ -1285,59 +1552,65 @@ func _build_island_dict(chunk_ids: Array, snapped_joints: Array[Dictionary]) -> 
 
 
 # =========================================================================
-# Helpers
+# Fast Scope & Binary Min-Heap Helpers
 # =========================================================================
 
-func _sever_node_joints(bid: String) -> void:
-	if not _adj.has(bid):
-		return
-	for jid: int in _adj[bid]:
-		_joints[jid]["intact"] = false
-		_joints[jid]["stress_ratio"] = 0.0
+func _collect_affected_building_scope(removed_indices: PackedInt32Array, fallback_radius: float, scope_mask: PackedByteArray) -> PackedInt32Array:
+	var seen_comps: Dictionary = {}
+	var out: Array[int] = []
+	for ri in removed_indices:
+		var cid := _n_comp_id[ri]
+		if cid >= 0 and cid < _comp_members.size() and not seen_comps.has(cid):
+			seen_comps[cid] = true
+			for mi in _comp_members[cid]:
+				if _n_alive[mi] == 1 and scope_mask[mi] == 0:
+					scope_mask[mi] = 1
+					out.append(mi)
 
-
-func _collect_local_subgraph(centers: Array[Vector3], radius: float) -> Dictionary:
-	var out: Dictionary = {}
-	var r_vec := Vector3(radius, radius, radius)
-	var r_sq := radius * radius
-	for origin: Vector3 in centers:
-		var box := AABB(origin - r_vec, r_vec * 2.0)
-		var min_c := _cell_of(box.position)
-		var max_c := _cell_of(box.end)
-		for cx in range(min_c.x, max_c.x + 1):
-			for cy in range(min_c.y, max_c.y + 1):
-				for cz in range(min_c.z, max_c.z + 1):
-					var key := Vector3i(cx, cy, cz)
-					if not _spatial_grid.has(key):
-						continue
-					for bid: String in _spatial_grid[key]:
-						if out.has(bid):
+	# Fallback only if removed blocks weren't part of a tracked building component
+	if out.is_empty():
+		var r := minf(fallback_radius, 12.0)
+		var r_sq := r * r
+		var r_vec := Vector3(r, r, r)
+		for ri in removed_indices:
+			var origin := Vector3(_n_x[ri], _n_y[ri], _n_z[ri])
+			var box := AABB(origin - r_vec, r_vec * 2.0)
+			var min_c := _cell_of(box.position)
+			var max_c := _cell_of(box.end)
+			for cx in range(min_c.x, max_c.x + 1):
+				for cy in range(min_c.y, max_c.y + 1):
+					for cz in range(min_c.z, max_c.z + 1):
+						var key := Vector3i(cx, cy, cz)
+						if not _spatial_grid.has(key):
 							continue
-						var n: Dictionary = _nodes[bid]
-						if not bool(n["alive"]):
-							continue
-						if (n["center"] as Vector3).distance_squared_to(origin) <= r_sq:
-							out[bid] = true
-	return out
+						for ni in (_spatial_grid[key] as Array):
+							if scope_mask[ni] == 1 or _n_alive[ni] == 0:
+								continue
+							var dx := _n_x[ni] - origin.x
+							var dy := _n_y[ni] - origin.y
+							var dz := _n_z[ni] - origin.z
+							if dx * dx + dy * dy + dz * dz <= r_sq:
+								scope_mask[ni] = 1
+								out.append(ni)
+
+	return PackedInt32Array(out)
 
 
-func _all_alive_ids() -> Array[String]:
-	var out: Array[String] = []
-	for bid: String in _nodes:
-		if bool(_nodes[bid]["alive"]):
-			out.append(bid)
-	return out
+func _alive_in_scope(scope_list: PackedInt32Array, scope_mask: PackedByteArray) -> PackedInt32Array:
+	var out: Array[int] = []
+	for ni in scope_list:
+		if scope_mask[ni] == 1 and _n_alive[ni] == 1:
+			out.append(ni)
+	return PackedInt32Array(out)
 
 
-func _alive_keys_of(scope_set: Dictionary) -> Array[String]:
-	var out: Array[String] = []
-	for bid: String in scope_set:
-		if _nodes.has(bid) and bool(_nodes[bid]["alive"]):
-			out.append(bid)
-	return out
+func _sever_node_joints(ni: int) -> void:
+	for jid in _n_adj[ni]:
+		_j_intact[jid] = 0
+		_j_stress[jid] = 0.0
 
 
-func _grid_insert(bid: String, box: AABB) -> void:
+func _grid_insert(idx: int, box: AABB) -> void:
 	var expanded := box.grow(JOINT_TOLERANCE * 0.5)
 	var min_c := _cell_of(expanded.position)
 	var max_c := _cell_of(expanded.end)
@@ -1347,7 +1620,7 @@ func _grid_insert(bid: String, box: AABB) -> void:
 				var key := Vector3i(cx, cy, cz)
 				if not _spatial_grid.has(key):
 					_spatial_grid[key] = []
-				(_spatial_grid[key] as Array).append(bid)
+				(_spatial_grid[key] as Array).append(idx)
 
 
 func _cell_of(p: Vector3) -> Vector3i:
@@ -1358,11 +1631,7 @@ func _cell_of(p: Vector3) -> Vector3i:
 	)
 
 
-# =========================================================================
-# Binary Min-Heap Helpers (Fast O(E log V) Cantilever Dijkstra)
-# =========================================================================
-
-static func _heap_push(ids: Array[String], dists: PackedFloat32Array, id: String, d: float) -> void:
+static func _heap_push_i(ids: PackedInt32Array, dists: PackedFloat32Array, id: int, d: float) -> void:
 	var idx := ids.size()
 	ids.append(id)
 	dists.append(d)
@@ -1370,16 +1639,16 @@ static func _heap_push(ids: Array[String], dists: PackedFloat32Array, id: String
 		var parent := (idx - 1) >> 1
 		if dists[parent] <= dists[idx]:
 			break
-		var tmp_id := ids[parent]
+		var ti := ids[parent]
 		ids[parent] = ids[idx]
-		ids[idx] = tmp_id
-		var tmp_d := dists[parent]
+		ids[idx] = ti
+		var td := dists[parent]
 		dists[parent] = dists[idx]
-		dists[idx] = tmp_d
+		dists[idx] = td
 		idx = parent
 
 
-static func _heap_pop(ids: Array[String], dists: PackedFloat32Array) -> String:
+static func _heap_pop_i(ids: PackedInt32Array, dists: PackedFloat32Array) -> int:
 	var top := ids[0]
 	var last_idx := ids.size() - 1
 	if last_idx == 0:
@@ -1402,252 +1671,11 @@ static func _heap_pop(ids: Array[String], dists: PackedFloat32Array) -> String:
 			smallest = right
 		if dists[idx] <= dists[smallest]:
 			break
-		var tmp_id := ids[idx]
+		var ti := ids[idx]
 		ids[idx] = ids[smallest]
-		ids[smallest] = tmp_id
-		var tmp_d := dists[idx]
+		ids[smallest] = ti
+		var td := dists[idx]
 		dists[idx] = dists[smallest]
-		dists[smallest] = tmp_d
+		dists[smallest] = td
 		idx = smallest
 	return top
-
-
-# =========================================================================
-# Center-of-Mass / Support-Footprint Overturning Instability Check
-# =========================================================================
-
-func _find_overturning_joints(scope_set: Dictionary) -> Array[int]:
-	var visited: Dictionary = {}
-	var snap_jids: Array[int] = []
-	var snap_seen: Dictionary = {}
-
-	for bid: String in scope_set:
-		if visited.has(bid):
-			continue
-		var start_n: Dictionary = _nodes[bid]
-		if not bool(start_n["alive"]) or bool(start_n["is_static_anchor"]) or bool(start_n["is_glass"]):
-			continue
-
-		# Gather alive non-static-anchor connected building component (even extending outside scope_set
-		# so we measure the full building's true Center of Mass & surviving ground pillars!)
-		var comp: Array[String] = []
-		var queue: Array[String] = [bid]
-		visited[bid] = true
-		var head := 0
-		var orig_comp_id := int(_initial_comp_id.get(bid, -1))
-		while head < queue.size():
-			var cur_id: String = queue[head]
-			head += 1
-			comp.append(cur_id)
-			for jid: int in _adj[cur_id]:
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]) or bool(j["is_glass"]):
-					continue
-				var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
-				if visited.has(nb_id):
-					continue
-				var nb: Dictionary = _nodes[nb_id]
-				if not bool(nb["alive"]) or bool(nb["is_static_anchor"]) or bool(nb["is_glass"]):
-					continue
-				visited[nb_id] = true
-				queue.append(nb_id)
-
-		if comp.size() < 8:
-			continue
-
-		var min_sx := INF
-		var max_sx := -INF
-		var min_sz := INF
-		var max_sz := -INF
-		var support_blocks: Array[String] = []
-		var elev_mass := 0.0
-		var com_x := 0.0
-		var com_z := 0.0
-		var max_y := -INF
-
-		for cid: String in comp:
-			var cn: Dictionary = _nodes[cid]
-			var cpos: Vector3 = cn["center"]
-			var caabb: AABB = cn["aabb"]
-			max_y = maxf(max_y, caabb.end.y)
-			if _is_ground_bearing_block(cid):
-				support_blocks.append(cid)
-				min_sx = minf(min_sx, caabb.position.x)
-				max_sx = maxf(max_sx, caabb.end.x)
-				min_sz = minf(min_sz, caabb.position.z)
-				max_sz = maxf(max_sz, caabb.end.z)
-			if cpos.y > _ground_y + 1.5:
-				var m: float = float(cn["mass"])
-				elev_mass += m
-				com_x += cpos.x * m
-				com_z += cpos.z * m
-
-		# Only tall/elevated buildings can overturn
-		if support_blocks.is_empty() or elev_mass <= 1.0 or (max_y - _ground_y) < 3.0:
-			continue
-
-		com_x /= elev_mass
-		com_z /= elev_mass
-
-		var com_outside: bool = (
-			com_x < min_sx - FOOTING_MARGIN
-			or com_x > max_sx + FOOTING_MARGIN
-			or com_z < min_sz - FOOTING_MARGIN
-			or com_z > max_sz + FOOTING_MARGIN
-		)
-
-		var orig_supports: int = int(_initial_comp_supports.get(orig_comp_id, support_blocks.size()))
-		var min_required_supports: int = maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO)))
-		var support_loss_collapse: bool = (orig_supports >= 4) and (support_blocks.size() < min_required_supports)
-
-		if not com_outside and not support_loss_collapse:
-			continue
-
-		# Snap vertical/base joints connecting surviving ground supports to the elevated superstructure
-		# so the unbalanced building pivots off its remaining feet and tumbles cleanly!
-		for sbid: String in support_blocks:
-			var sn: Dictionary = _nodes[sbid]
-			var sy: float = (sn["center"] as Vector3).y
-			for jid: int in _adj[sbid]:
-				if snap_seen.has(jid):
-					continue
-				var j: Dictionary = _joints[jid]
-				if not bool(j["intact"]):
-					continue
-				var other_id: String = j["b"] if j["a"] == sbid else j["a"]
-				var other: Dictionary = _nodes[other_id]
-				if bool(other["is_static_anchor"]):
-					continue
-				if (other["center"] as Vector3).y > sy + 0.05 or not bool(j["is_vertical"]):
-					snap_seen[jid] = true
-					snap_jids.append(jid)
-
-	return snap_jids
-
-
-# =========================================================================
-# Thread-Safe Speculative Pre-Solve (For In-Flight Rocket WorkerThreadPool)
-# =========================================================================
-
-## Create a completely self-contained, thread-safe clone of the solver's local
-## subgraph around `center` within `radius` (pure value copies — zero shared
-## Dictionaries or SceneTree/Object references so WorkerThreadPool can solve
-## off the main thread while a rocket is still flying!).
-func clone_local_subgraph(center: Vector3, radius: float = DEFAULT_LOCAL_RADIUS) -> BlockStructuralSolver:
-	var clone := BlockStructuralSolver.new()
-	clone._ground_y = _ground_y
-	clone._local_radius = _local_radius
-	clone._max_waves = _max_waves
-	clone._max_chunk_blocks = _max_chunk_blocks
-	clone._wave_delay_step = _wave_delay_step
-
-	var sub_set := _collect_local_subgraph([center], radius)
-	# Include 1-hop intact neighbors of the local subgraph so boundary anchors stay accurate
-	var expanded: Dictionary = sub_set.duplicate()
-	for bid: String in sub_set:
-		for jid: int in _adj[bid]:
-			var j: Dictionary = _joints[jid]
-			var other_id: String = j["b"] if j["a"] == bid else j["a"]
-			if _nodes.has(other_id):
-				expanded[other_id] = true
-
-	var comp_ids_seen: Dictionary = {}
-	for bid: String in expanded:
-		var src: Dictionary = _nodes[bid]
-		var dst := {
-			"id": bid,
-			"center": src["center"],
-			"size": src["size"],
-			"aabb": src["aabb"],
-			"material": src["material"],
-			"color": src["color"],
-			"tags": (src["tags"] as PackedStringArray).duplicate(),
-			"block": null,  # Resolved back on main thread by block_id (thread-safe!)
-			"profile": (src["profile"] as Dictionary).duplicate(),
-			"is_glass": bool(src["is_glass"]),
-			"mass": float(src["mass"]),
-			"is_static_anchor": bool(src["is_static_anchor"]),
-			"is_ground_supported": bool(src["is_ground_supported"]),
-			"is_anchor": bool(src["is_anchor"]),
-			"alive": bool(src["alive"]),
-			"stress": float(src["stress"]),
-			"load_down": float(src["load_down"]),
-			"moment_down": float(src.get("moment_down", 0.0)),
-			"cantilever_dist": float(src["cantilever_dist"]),
-			"init_cantilever_dist": float(src.get("init_cantilever_dist", 0.0)),
-			"explosion_radius": float(src["explosion_radius"]),
-			"explosion_damage": float(src["explosion_damage"]),
-		}
-		clone._nodes[bid] = dst
-		clone._adj[bid] = [] as Array[int]
-		clone._grid_insert(bid, dst["aabb"] as AABB)
-		if _initial_comp_id.has(bid):
-			var cid: int = int(_initial_comp_id[bid])
-			clone._initial_comp_id[bid] = cid
-			if not comp_ids_seen.has(cid):
-				comp_ids_seen[cid] = true
-				clone._initial_comp_supports[cid] = int(_initial_comp_supports.get(cid, 0))
-
-	var copied_joints: Dictionary = {}
-	for bid: String in expanded:
-		for jid: int in _adj[bid]:
-			if copied_joints.has(jid):
-				continue
-			var sj: Dictionary = _joints[jid]
-			var ja: String = sj["a"]
-			var jb: String = sj["b"]
-			if not expanded.has(ja) or not expanded.has(jb):
-				continue
-			copied_joints[jid] = true
-			var new_jid := clone._joints.size()
-			var dj := sj.duplicate()
-			dj["id"] = new_jid
-			dj["orig_joint_id"] = jid
-			clone._joints.append(dj)
-			(clone._adj[ja] as Array).append(new_jid)
-			(clone._adj[jb] as Array).append(new_jid)
-
-	return clone
-
-
-## Apply the mutated node/joint state from a pre-solved `clone_local_subgraph`
-## back onto this main-thread solver in O(local_subgraph) (< 0.15 ms!).
-func adopt_speculative_clone(spec_clone: BlockStructuralSolver, spec_result: Dictionary) -> Dictionary:
-	for bid: String in spec_clone._nodes:
-		if not _nodes.has(bid):
-			continue
-		var sn: Dictionary = spec_clone._nodes[bid]
-		var dn: Dictionary = _nodes[bid]
-		dn["alive"] = bool(sn["alive"])
-		dn["stress"] = float(sn["stress"])
-		dn["load_down"] = float(sn["load_down"])
-		dn["cantilever_dist"] = float(sn["cantilever_dist"])
-
-	for dj: Dictionary in spec_clone._joints:
-		var orig_jid: int = int(dj.get("orig_joint_id", -1))
-		if orig_jid >= 0 and orig_jid < _joints.size():
-			var tj: Dictionary = _joints[orig_jid]
-			tj["intact"] = bool(dj["intact"])
-			tj["stress_ratio"] = float(dj["stress_ratio"])
-			tj["carried_load"] = float(dj["carried_load"])
-			tj["in_tension"] = bool(dj.get("in_tension", false))
-
-	# Re-attach main-thread `block` references inside detached islands
-	for isl_var in spec_result.get("immediate_islands", []):
-		_rehydrate_island_blocks(isl_var as Dictionary)
-	for w_var in spec_result.get("fracture_waves", []):
-		var w: Dictionary = w_var as Dictionary
-		for isl_var in w.get("detached_islands", []):
-			_rehydrate_island_blocks(isl_var as Dictionary)
-
-	spec_result["stress_map"] = get_stress_map()
-	return spec_result
-
-
-func _rehydrate_island_blocks(island: Dictionary) -> void:
-	for b_var in island.get("blocks", []):
-		if b_var is Dictionary:
-			var bd: Dictionary = b_var as Dictionary
-			var bid: String = str(bd.get("id", ""))
-			if _nodes.has(bid):
-				bd["block"] = _nodes[bid]["block"]

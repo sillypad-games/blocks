@@ -613,9 +613,9 @@ func _execute_blast(
 	if radius <= 0.001 or _entries.is_empty():
 		return empty
 
-	# Ensure any merged collision bodies added after setup() are snapshotted
-	# before we mutate them so reset_all() can always restore cleanly.
-	_snapshot_merged_bodies()
+	# Only snapshot merged collision bodies if setup() did not already capture them
+	if _collision_snapshots.is_empty():
+		_snapshot_merged_bodies()
 
 	var outer_radius: float = radius * maxf(scorch_mult, 1.0)
 	var candidates: Array[String] = _query_sphere(origin, outer_radius)
