@@ -24,6 +24,7 @@ func _ready() -> void:
 	_test_hanging_tension_overturning_and_predictive_async()
 	_test_split_solve_and_component_versions()
 	_test_async_fracture_waves()
+	_test_regional_solve_matches_whole_solve()
 
 	print("")
 	print("=".repeat(60))
@@ -884,4 +885,60 @@ func _test_async_fracture_waves() -> void:
 	_assert(int(sys.get_stats()["destroyed_count"]) == 0, "reset_all restores every block after async blasts")
 	_assert(bool(sys.get_structural_solver().validate_equilibrium()["stable"]), "...and the solver is back in equilibrium")
 	inline_sys.cancel_all_predictions()
+
+
+# =========================================================================
+# 9. Regional Solve: a big building is solved from what a blast changed
+# =========================================================================
+
+# One solver that re-solves the building whole and one that solves it regionally, fed the
+# same removals one after another. What comes loose must be the same blocks each time.
+func _test_regional_solve_matches_whole_solve() -> void:
+	_section("Regional Solve — Same Blocks Come Loose As A Whole-Building Solve")
+
+	var entries := _two_tower_entries()
+	var whole := BlockStructuralSolver.new()
+	whole.setup(entries, 0.0, {"regional_min_nodes": 0})
+	var regional := BlockStructuralSolver.new()
+	regional.setup(entries, 0.0, {"regional_min_nodes": 1})
+
+	# 1. A roof tile out of the middle: nothing else moves.
+	var w1 := whole.solve_after_removal(["a_roof_2_2"])
+	var r1 := regional.solve_after_removal(["a_roof_2_2"])
+	_assert(not bool(whole.get_last_solve_stats()["regional"]), "regional_min_nodes 0 keeps the whole-building solve")
+	_assert(bool(regional.get_last_solve_stats()["regional"]), "regional_min_nodes 1 solves the tower regionally")
+	_assert(_sorted_ids(r1["all_detached_ids"]) == _sorted_ids(w1["all_detached_ids"]),
+		"A hole in the roof detaches the same blocks either way (%d)" % (r1["all_detached_ids"] as Array).size())
+
+	# 2. One pillar cut at the foot, on the state the first solve left.
+	var w2 := whole.solve_after_removal(["a_p0_0"])
+	var r2 := regional.solve_after_removal(["a_p0_0"])
+	_assert(_sorted_ids(r2["all_detached_ids"]) == _sorted_ids(w2["all_detached_ids"]),
+		"One pillar cut at the foot detaches the same blocks either way (%d)" % (r2["all_detached_ids"] as Array).size())
+	_assert(int(regional.get_last_solve_stats()["cd_recomputed"]) > 0,
+		"The regional solve looked up support again for the blocks the cut touched (%d)" % int(regional.get_last_solve_stats()["cd_recomputed"]))
+
+	# 3. Two more pillars: the tower comes down, in both.
+	var w3 := whole.solve_after_removal(["a_p1_0", "a_p2_0"])
+	var r3 := regional.solve_after_removal(["a_p1_0", "a_p2_0"])
+	_assert(_sorted_ids(r3["all_detached_ids"]) == _sorted_ids(w3["all_detached_ids"]),
+		"Three of four supports gone detaches the same blocks either way (%d)" % (r3["all_detached_ids"] as Array).size())
+	_assert((w3["all_detached_ids"] as Array).size() >= 10,
+		"...and that is a real collapse (detached=%d)" % (w3["all_detached_ids"] as Array).size())
+
+	# 4. The other tower was never touched and still stands in both.
+	var gone_b := 0
+	for res: Dictionary in [r1, r2, r3]:
+		for id_v in (res["all_detached_ids"] as Array):
+			if str(id_v).begins_with("b_"):
+				gone_b += 1
+	_assert(gone_b == 0, "A regional solve of one tower detaches nothing of the other (got %d)" % gone_b)
+
+	# 5. reset_all puts a regionally solved building back to a state a fresh solve agrees with.
+	regional.reset_all()
+	whole.reset_all()
+	var w5 := whole.solve_after_removal(["a_p1_0", "a_p2_0", "a_p3_0"])
+	var r5 := regional.solve_after_removal(["a_p1_0", "a_p2_0", "a_p3_0"])
+	_assert(_sorted_ids(r5["all_detached_ids"]) == _sorted_ids(w5["all_detached_ids"]),
+		"After reset_all the two solves agree again on a fresh collapse (%d)" % (r5["all_detached_ids"] as Array).size())
 

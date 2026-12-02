@@ -18,6 +18,11 @@ extends RefCounted
 ## version (`get_component_versions`), so work done ahead of time for one building stays
 ## valid while a different building changes.
 ##
+## A building of `regional_min_nodes` blocks or more is not re-solved whole. It is solved
+## from the state the last solve left, and only where a removal changes it (see "Regional
+## solve" below), so one connected world of many thousand blocks costs a blast what the
+## blast touched.
+##
 ## Zero game dependencies — operates purely on generic block entry dictionaries.
 
 const JOINT_TOLERANCE := 0.22
@@ -30,10 +35,16 @@ const DEFAULT_MAX_WAVES := 6
 const WAVE_DELAY_STEP := 0.14
 const CALIBRATION_TARGET := 0.50
 const CALIBRATION_TRIGGER := 0.52
-const MAX_BASELINE_SCALE := 10.0
+const MAX_BASELINE_SCALE := 1.0e6
 const FOOTING_MARGIN := 0.85
 const MIN_SUPPORT_RATIO := 0.30
 const TENSION_STRENGTH_FACTOR := 0.18
+# A building this big or bigger is solved regionally. The whole-building solve costs
+# its size per wave; under this it is cheap enough to keep its exact answer.
+const DEFAULT_REGIONAL_MIN_NODES := 1500
+# A regional solve stops passing a load change on once it is this small a share of the
+# receiving block's own load.
+const DEFAULT_REGIONAL_TOLERANCE := 0.02
 
 const PROFILES := {
 	"pillar": {
@@ -97,6 +108,9 @@ var _local_radius: float = DEFAULT_LOCAL_RADIUS
 var _max_waves: int = DEFAULT_MAX_WAVES
 var _max_chunk_blocks: int = MAX_CHUNK_BLOCKS
 var _wave_delay_step: float = WAVE_DELAY_STEP
+var _regional_min_nodes: int = DEFAULT_REGIONAL_MIN_NODES
+var _max_baseline_scale: float = MAX_BASELINE_SCALE
+var _regional_tolerance: float = DEFAULT_REGIONAL_TOLERANCE
 
 # Metadata / ID maps (read-only after setup)
 var _node_count: int = 0
@@ -153,10 +167,23 @@ var _j_tension: PackedByteArray = PackedByteArray()
 var _j_stress: PackedFloat32Array = PackedFloat32Array()
 var _j_load: PackedFloat32Array = PackedFloat32Array()
 var _j_moment: PackedFloat32Array = PackedFloat32Array()
+# Which end of a joint is sending its load through it: 0 nobody, 1 `_j_a`, 2 `_j_b`.
+# One joint only ever carries one block's share, so this plus `_j_load` is enough to
+# take a share back when its sender or its receiver changes.
+var _j_from: PackedByteArray = PackedByteArray()
+# The load and moment each block had when it last handed them on. A regional solve
+# re-sends a block's load when what it holds has drifted from this.
+var _n_flow_load: PackedFloat32Array = PackedFloat32Array()
+var _n_flow_moment: PackedFloat32Array = PackedFloat32Array()
+# Per building: blocks whose hand-on is out of date (a regional solve's to-do list).
+# Plain Arrays, so they are shared by reference; a clone gets its own copies.
+var _comp_dirty: Array = []
 
 # Building component lookup (comp_id -> PackedInt32Array of member node indices + anchor neighbors)
 var _comp_members: Array[PackedInt32Array] = []
 var _comp_init_supports: PackedInt32Array = PackedInt32Array()
+# The ground-bearing blocks of each building (read-only after setup).
+var _comp_support_nodes: Array[PackedInt32Array] = []
 
 # Spatial hash (Vector3i -> PackedInt32Array of node indices)
 var _spatial_grid: Dictionary = {}
@@ -173,6 +200,35 @@ var _state_serial: int = 0
 var _clone_serial: int = -1
 # Set from the main thread to make a worker's continue_fracture() stop between waves.
 var _cancel_requested: bool = false
+
+# On a worker clone: every block a regional solve wrote, so adopting the clone copies
+# those and not the whole building. `_touched_all` once a whole-building solve ran too.
+var _track_touched: bool = false
+var _touched_all: bool = false
+var _touched: PackedInt32Array = PackedInt32Array()
+var _touched_mask: PackedByteArray = PackedByteArray()
+# What the last regional solve cost, in blocks (see get_last_solve_stats()).
+var _stat_regional: bool = false
+var _stat_cd_recomputed: int = 0
+var _stat_reflowed: int = 0
+var _stat_detached: int = 0
+
+# Scratch for _reflow_node() / _reg_reflow() (one solver is one thread, so members do).
+var _rf_j: PackedInt32Array = PackedInt32Array()
+var _rf_o: PackedInt32Array = PackedInt32Array()
+var _rf_k: PackedByteArray = PackedByteArray()
+var _rf_recv: PackedInt32Array = PackedInt32Array()
+var _rf_heap: PackedInt64Array = PackedInt64Array()
+var _rf_done: PackedByteArray = PackedByteArray()
+var _rf_queued: PackedByteArray = PackedByteArray()
+var _rf_wrote: PackedInt32Array = PackedInt32Array()
+var _rf_wrote_mask: PackedByteArray = PackedByteArray()
+var _rf_check: PackedInt32Array = PackedInt32Array()
+
+const _CD_UNREACHED := 1.0e30
+const _CD_TIGHT_TOL := 0.001
+const _REG_SETTLE_PASSES := 4
+const _OVERTURN_PIECE_CAP := 3000
 
 # Sort key layout (63 bits, always positive): Y bucket 16 | cantilever 27 | node index 20.
 const _SORT_IDX_BITS := 20
@@ -193,6 +249,12 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 		_max_chunk_blocks = maxi(int(config["max_chunk_blocks"]), 4)
 	if config.has("wave_delay_step"):
 		_wave_delay_step = maxf(float(config["wave_delay_step"]), 0.02)
+	if config.has("max_baseline_scale"):
+		_max_baseline_scale = maxf(float(config["max_baseline_scale"]), 1.0)
+	if config.has("regional_min_nodes"):
+		_regional_min_nodes = int(config["regional_min_nodes"])
+	if config.has("regional_tolerance"):
+		_regional_tolerance = maxf(float(config["regional_tolerance"]), 0.0)
 
 	# 1. Create dense node arrays
 	_node_count = entries.size()
@@ -221,6 +283,8 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 	_n_cd.resize(_node_count)
 	_n_load.resize(_node_count)
 	_n_moment.resize(_node_count)
+	_n_flow_load.resize(_node_count)
+	_n_flow_moment.resize(_node_count)
 
 	var adj_lists: Array = []
 	adj_lists.resize(_node_count)
@@ -297,6 +361,21 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 			"stress_map": {} if _is_worker_clone else get_stress_map(),
 		}
 
+	var comp_ids := _component_ids_of(newly_removed)
+	if _is_regional(comp_ids):
+		_reset_stats(true)
+		var reg_detached: Array[String] = []
+		var reg_immediate := _reg_detach(newly_removed, PackedInt32Array(), [] as Array[Dictionary], reg_detached)
+		var reg_waves := _reg_fracture_waves(comp_ids, max_waves, reg_detached)
+		return {
+			"immediate_islands": reg_immediate,
+			"fracture_waves": reg_waves,
+			"all_detached_ids": reg_detached,
+			"stress_map": {} if _is_worker_clone else get_stress_map(),
+		}
+	_reset_stats(false)
+	_note_whole_solve(comp_ids)
+
 	# Scope strictly to the affected building component(s) (O(building_size) instead of whole map!)
 	var scope_mask := PackedByteArray()
 	scope_mask.resize(_node_count)
@@ -344,6 +423,21 @@ func begin_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
 		return out
 	out["removed_count"] = newly_removed.size()
 
+	var comp_ids := _component_ids_of(newly_removed)
+	out["component_ids"] = comp_ids
+	if _is_regional(comp_ids):
+		_reset_stats(true)
+		var reg_detached: Array[String] = []
+		out["immediate_islands"] = _reg_detach(newly_removed, PackedInt32Array(), [] as Array[Dictionary], reg_detached)
+		if max_waves <= 0:
+			out["fracture_waves"] = _reg_fracture_waves(comp_ids, 0, reg_detached)
+		else:
+			out["complete"] = false
+		out["all_detached_ids"] = reg_detached
+		return out
+	_reset_stats(false)
+	_note_whole_solve(comp_ids)
+
 	var scope_mask := PackedByteArray()
 	scope_mask.resize(_node_count)
 	var scope_list := _collect_affected_building_scope(newly_removed, local_radius, scope_mask)
@@ -351,8 +445,6 @@ func begin_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
 	var no_joints: Array[Dictionary] = []
 	out["immediate_islands"] = _detach_unsupported(scope_list, scope_mask, no_joints, all_detached_ids)
 
-	var comp_ids := _component_ids_of(newly_removed)
-	out["component_ids"] = comp_ids
 	if comp_ids.is_empty() or max_waves <= 0:
 		out["fracture_waves"] = _solve_fracture_waves(scope_list, scope_mask, max_waves, all_detached_ids)
 	else:
@@ -367,10 +459,19 @@ func begin_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionary:
 ## have. Returns `fracture_waves`, `all_detached_ids` and `cancelled`.
 func continue_fracture(component_ids: PackedInt32Array, opts: Dictionary = {}) -> Dictionary:
 	var max_waves: int = maxi(int(opts.get("max_waves", _max_waves)), 0)
+	var all_detached_ids: Array[String] = []
+	if _is_regional(component_ids):
+		_stat_regional = true
+		var reg_waves := _reg_fracture_waves(component_ids, max_waves, all_detached_ids)
+		return {
+			"fracture_waves": reg_waves,
+			"all_detached_ids": all_detached_ids,
+			"cancelled": _cancel_requested,
+		}
+	_note_whole_solve(component_ids)
 	var scope_mask := PackedByteArray()
 	scope_mask.resize(_node_count)
 	var scope_list := _scope_of_components(component_ids, scope_mask)
-	var all_detached_ids: Array[String] = []
 	var fracture_waves := _solve_fracture_waves(scope_list, scope_mask, max_waves, all_detached_ids)
 	return {
 		"fracture_waves": fracture_waves,
@@ -665,6 +766,11 @@ func reset_all() -> void:
 	_j_stress.fill(0.0)
 	_j_load.fill(0.0)
 	_j_moment.fill(0.0)
+	_j_from.fill(0)
+	_n_flow_load.fill(0.0)
+	_n_flow_moment.fill(0.0)
+	for lst in _comp_dirty:
+		(lst as Array).clear()
 	if _node_count > 0:
 		var all_indices := PackedInt32Array()
 		all_indices.resize(_node_count)
@@ -728,6 +834,8 @@ func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIU
 	clone._max_waves = _max_waves
 	clone._max_chunk_blocks = _max_chunk_blocks
 	clone._wave_delay_step = _wave_delay_step
+	clone._regional_min_nodes = _regional_min_nodes
+	clone._regional_tolerance = _regional_tolerance
 
 	clone._node_count = _node_count
 	clone._joint_count = _joint_count
@@ -768,6 +876,7 @@ func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIU
 	clone._n_sort_base = _n_sort_base
 	clone._comp_members = _comp_members
 	clone._comp_init_supports = _comp_init_supports
+	clone._comp_support_nodes = _comp_support_nodes
 	clone._spatial_grid = _spatial_grid
 	# The clone bumps its own copy; what it was cloned at is what adoption checks.
 	clone._comp_version = _comp_version.duplicate()
@@ -785,6 +894,12 @@ func clone_local_subgraph(_center: Vector3, _radius: float = DEFAULT_LOCAL_RADIU
 	clone._j_stress = _j_stress.duplicate()
 	clone._j_load = _j_load.duplicate()
 	clone._j_moment = _j_moment.duplicate()
+	clone._j_from = _j_from.duplicate()
+	clone._n_flow_load = _n_flow_load.duplicate()
+	clone._n_flow_moment = _n_flow_moment.duplicate()
+	clone._comp_dirty = _comp_dirty.duplicate(true)
+	clone._track_touched = true
+	clone._touched_mask.resize(_node_count)
 	return clone
 
 
@@ -802,6 +917,7 @@ func adopt_speculative_clone(
 	component_ids: PackedInt32Array = PackedInt32Array(),
 	with_stress_map: bool = true
 ) -> Dictionary:
+	_reset_stats(spec_clone._stat_regional)
 	if component_ids.is_empty():
 		_take_clone_arrays(spec_clone)
 		_touch_all_components()
@@ -820,29 +936,47 @@ func adopt_component_state(spec_clone: BlockStructuralSolver, component_ids: Pac
 		# Nothing here moved since the clone was taken: its arrays ARE the new state.
 		_take_clone_arrays(spec_clone)
 	else:
+		if spec_clone._track_touched and not spec_clone._touched_all:
+			# A regional solve wrote a few blocks of a big building: copy those.
+			_copy_node_state(spec_clone, spec_clone._touched, false)
+		else:
+			for cid in component_ids:
+				if cid >= 0 and cid < _comp_members.size():
+					_copy_node_state(spec_clone, _comp_members[cid], true)
 		for cid in component_ids:
-			if cid < 0 or cid >= _comp_members.size():
-				continue
-			for ni in _comp_members[cid]:
-				# Static anchors are shared between buildings and carry no solved state.
-				if _n_static[ni] == 1:
-					continue
-				_n_alive[ni] = spec_clone._n_alive[ni]
-				_n_stress[ni] = spec_clone._n_stress[ni]
-				_n_cd[ni] = spec_clone._n_cd[ni]
-				_n_load[ni] = spec_clone._n_load[ni]
-				_n_moment[ni] = spec_clone._n_moment[ni]
-				for jid in _n_adj[ni]:
-					# Each joint once: from its `a` end, or from `b` when `a` is static.
-					var ja := _j_a[jid]
-					if ja != ni and _n_static[ja] == 0:
-						continue
-					_j_intact[jid] = spec_clone._j_intact[jid]
-					_j_tension[jid] = spec_clone._j_tension[jid]
-					_j_stress[jid] = spec_clone._j_stress[jid]
-					_j_load[jid] = spec_clone._j_load[jid]
-					_j_moment[jid] = spec_clone._j_moment[jid]
+			if cid >= 0 and cid < _comp_dirty.size():
+				_comp_dirty[cid] = (spec_clone._comp_dirty[cid] as Array).duplicate()
+	_stat_cd_recomputed += spec_clone._stat_cd_recomputed
+	_stat_reflowed += spec_clone._stat_reflowed
+	_stat_detached += spec_clone._stat_detached
 	_touch_components(component_ids)
+
+
+# Copy the solved state of `nodes`, and of the joints on them, from a clone.
+func _copy_node_state(spec_clone: BlockStructuralSolver, nodes: PackedInt32Array, each_joint_once: bool) -> void:
+	for ni in nodes:
+		# Static anchors are shared between buildings and carry no solved state.
+		if _n_static[ni] == 1:
+			continue
+		_n_alive[ni] = spec_clone._n_alive[ni]
+		_n_stress[ni] = spec_clone._n_stress[ni]
+		_n_cd[ni] = spec_clone._n_cd[ni]
+		_n_load[ni] = spec_clone._n_load[ni]
+		_n_moment[ni] = spec_clone._n_moment[ni]
+		_n_flow_load[ni] = spec_clone._n_flow_load[ni]
+		_n_flow_moment[ni] = spec_clone._n_flow_moment[ni]
+		for jid in _n_adj[ni]:
+			if each_joint_once:
+				# From its `a` end, or from `b` when `a` is static.
+				var ja := _j_a[jid]
+				if ja != ni and _n_static[ja] == 0:
+					continue
+			_j_intact[jid] = spec_clone._j_intact[jid]
+			_j_tension[jid] = spec_clone._j_tension[jid]
+			_j_stress[jid] = spec_clone._j_stress[jid]
+			_j_load[jid] = spec_clone._j_load[jid]
+			_j_moment[jid] = spec_clone._j_moment[jid]
+			_j_from[jid] = spec_clone._j_from[jid]
 
 
 ## Re-attach main-thread `block` references inside the islands of a worker result
@@ -867,6 +1001,10 @@ func _take_clone_arrays(spec_clone: BlockStructuralSolver) -> void:
 	_j_stress = spec_clone._j_stress
 	_j_load = spec_clone._j_load
 	_j_moment = spec_clone._j_moment
+	_j_from = spec_clone._j_from
+	_n_flow_load = spec_clone._n_flow_load
+	_n_flow_moment = spec_clone._n_flow_moment
+	_comp_dirty = spec_clone._comp_dirty
 
 
 func _rehydrate_island_blocks(island: Dictionary) -> void:
@@ -892,6 +1030,8 @@ func _clear() -> void:
 	_n_adj.clear()
 	_comp_members.clear()
 	_comp_init_supports.clear()
+	_comp_support_nodes.clear()
+	_comp_dirty.clear()
 	_comp_version.clear()
 	_state_serial = 0
 	_clone_serial = -1
@@ -1093,11 +1233,15 @@ func _build_joints(adj_lists: Array) -> void:
 	_j_load.fill(0.0)
 	_j_moment.resize(_joint_count)
 	_j_moment.fill(0.0)
+	_j_from.resize(_joint_count)
+	_j_from.fill(0)
 
 
 func _index_initial_buildings() -> void:
 	_comp_members.clear()
 	_comp_init_supports.clear()
+	_comp_support_nodes.clear()
+	_comp_dirty.clear()
 	_n_comp_id.fill(-1)
 
 	for i in range(_node_count):
@@ -1109,6 +1253,7 @@ func _index_initial_buildings() -> void:
 		var head := 0
 		var support_cnt := 0
 		var members: Array[int] = []
+		var supports := PackedInt32Array()
 		var static_touching: Dictionary = {}
 
 		while head < queue.size():
@@ -1117,6 +1262,7 @@ func _index_initial_buildings() -> void:
 			members.append(cur)
 			if _n_glass[cur] == 0 and _n_ground_bearing[cur] == 1:
 				support_cnt += 1
+				supports.append(cur)
 			for jid in _n_adj[cur]:
 				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
 				if _n_static[nb] == 1:
@@ -1132,6 +1278,8 @@ func _index_initial_buildings() -> void:
 
 		_comp_members.append(PackedInt32Array(members))
 		_comp_init_supports.append(support_cnt)
+		_comp_support_nodes.append(supports)
+		_comp_dirty.append([])
 
 	_comp_version.resize(_comp_members.size())
 	_comp_version.fill(0)
@@ -1154,7 +1302,7 @@ func _calibrate_baseline_scales(all_mask: PackedByteArray) -> void:
 		var trigger: float = 0.42 if is_g else CALIBRATION_TRIGGER
 		var target: float = 0.38 if is_g else CALIBRATION_TARGET
 		if raw_sr > trigger:
-			_j_bscale[jid] = clampf(raw_sr / target, 1.0, MAX_BASELINE_SCALE)
+			_j_bscale[jid] = clampf(raw_sr / target, 1.0, _max_baseline_scale)
 
 
 # =========================================================================
@@ -1185,6 +1333,7 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				_j_load[jid] = 0.0
 				_j_moment[jid] = 0.0
 				_j_tension[jid] = 0
+				_j_from[jid] = 0
 
 	# Step A.1: Pure vertical compression chains from bases (cantilever_dist = 0)
 	var vert_q: Array[int] = []
@@ -1342,9 +1491,11 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 			var share := my_hload * (up_w[u] * inv_tw)
 			_j_load[jid] += share
 			_j_tension[jid] = 1
+			_j_from[jid] = 1 if _j_a[jid] == ni else 2
 			if scope_mask[other] == 1 and _n_static[other] == 0:
 				_n_load[other] += share
-			var t_sr := _j_load[jid] / _j_tension_cap[jid]
+			var t_sc: float = _j_bscale[jid] if use_baseline_scale else 1.0
+			var t_sr := (_j_load[jid] / _j_tension_cap[jid]) / t_sc
 			if t_sr > _j_stress[jid]:
 				_j_stress[jid] = t_sr
 
@@ -1366,6 +1517,8 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 		var my_moment := _n_moment[ni]
 		var my_x := _n_x[ni]
 		var my_z := _n_z[ni]
+		_n_flow_load[ni] = my_load
+		_n_flow_moment[ni] = my_moment
 
 		v_jids.clear()
 		v_others.clear()
@@ -1424,6 +1577,7 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				var other := v_others[k]
 				_j_load[jid] += share
 				_j_moment[jid] += my_moment * frac
+				_j_from[jid] = 1 if _j_a[jid] == ni else 2
 				if scope_mask[other] == 1 and _n_static[other] == 0 and _n_ground[other] == 0:
 					_n_load[other] += share
 				var sc: float = _j_bscale[jid] if use_baseline_scale else 1.0
@@ -1440,6 +1594,7 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				var jid := h_jids[k]
 				var other := h_others[k]
 				_j_load[jid] += share
+				_j_from[jid] = 1 if _j_a[jid] == ni else 2
 				var ddx := my_x - _n_x[other]
 				var ddz := my_z - _n_z[other]
 				var step_h := maxf(sqrt(ddx * ddx + ddz * ddz), 0.35)
@@ -1459,6 +1614,11 @@ func _compute_stress_dense(alive_ids: PackedInt32Array, scope_mask: PackedByteAr
 				var sr := maxf(load_sr, cant_sr)
 				if sr > _j_stress[jid]:
 					_j_stress[jid] = sr
+
+	for ni in dyn_nodes:
+		if hanging[ni] == 1:
+			_n_flow_load[ni] = _n_load[ni]
+			_n_flow_moment[ni] = _n_moment[ni]
 
 	# Update non-glass node stress from incident intact joints
 	for k in range(n_alive):
@@ -1528,65 +1688,76 @@ func _find_overturning_joints_dense(alive_sub: PackedInt32Array) -> PackedInt32A
 				visited[nb] = 1
 				comp.append(nb)
 
-		if comp.size() < 8:
-			continue
-
-		var min_sx := INF
-		var max_sx := -INF
-		var min_sz := INF
-		var max_sz := -INF
-		var support_blocks: Array[int] = []
-		var elev_mass := 0.0
-		var com_x := 0.0
-		var com_z := 0.0
-		var max_y := -INF
-
-		for ci in comp:
-			max_y = maxf(max_y, _n_max_y[ci])
-			if _n_ground_bearing[ci] == 1:
-				support_blocks.append(ci)
-				min_sx = minf(min_sx, _n_min_x[ci])
-				max_sx = maxf(max_sx, _n_max_x[ci])
-				min_sz = minf(min_sz, _n_min_z[ci])
-				max_sz = maxf(max_sz, _n_max_z[ci])
-			if _n_y[ci] > _ground_y + 1.5:
-				var m := _n_mass[ci]
-				elev_mass += m
-				com_x += _n_x[ci] * m
-				com_z += _n_z[ci] * m
-
-		if support_blocks.is_empty() or elev_mass <= 1.0 or (max_y - _ground_y) < 3.0:
-			continue
-
-		com_x /= elev_mass
-		com_z /= elev_mass
-
-		var com_outside: bool = (
-			com_x < min_sx - FOOTING_MARGIN
-			or com_x > max_sx + FOOTING_MARGIN
-			or com_z < min_sz - FOOTING_MARGIN
-			or com_z > max_sz + FOOTING_MARGIN
-		)
-		var orig_supports: int = _comp_init_supports[orig_cid] if (orig_cid >= 0 and orig_cid < _comp_init_supports.size()) else support_blocks.size()
-		var min_req: int = maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO)))
-		var support_loss: bool = (orig_supports >= 4) and (support_blocks.size() < min_req)
-
-		if not com_outside and not support_loss:
-			continue
-
-		for sbi in support_blocks:
-			var sy := _n_y[sbi]
-			for jid in _n_adj[sbi]:
-				if snap_seen[jid] == 1 or _j_intact[jid] == 0:
-					continue
-				var other := _j_b[jid] if _j_a[jid] == sbi else _j_a[jid]
-				if _n_static[other] == 1:
-					continue
-				if _n_y[other] > sy + 0.05 or _j_vert[jid] == 0:
-					snap_seen[jid] = 1
-					snap_jids.append(jid)
+		_overturn_piece(comp, orig_cid, snap_seen, snap_jids)
 
 	return snap_jids
+
+
+# One free-standing piece: is its centre of mass outside its footing, or has it lost
+# most of the supports its building started with? If so, the joints over its supports go.
+func _overturn_piece(comp: Array[int], orig_cid: int, snap_seen: PackedByteArray, snap_jids: PackedInt32Array) -> void:
+	if comp.size() < 8:
+		return
+
+	var min_sx := INF
+	var max_sx := -INF
+	var min_sz := INF
+	var max_sz := -INF
+	var support_blocks: Array[int] = []
+	var elev_mass := 0.0
+	var com_x := 0.0
+	var com_z := 0.0
+	var max_y := -INF
+
+	for ci in comp:
+		max_y = maxf(max_y, _n_max_y[ci])
+		if _n_ground_bearing[ci] == 1:
+			support_blocks.append(ci)
+			min_sx = minf(min_sx, _n_min_x[ci])
+			max_sx = maxf(max_sx, _n_max_x[ci])
+			min_sz = minf(min_sz, _n_min_z[ci])
+			max_sz = maxf(max_sz, _n_max_z[ci])
+		if _n_y[ci] > _ground_y + 1.5:
+			var m := _n_mass[ci]
+			elev_mass += m
+			com_x += _n_x[ci] * m
+			com_z += _n_z[ci] * m
+
+	if support_blocks.is_empty() or elev_mass <= 1.0 or (max_y - _ground_y) < 3.0:
+		return
+
+	com_x /= elev_mass
+	com_z /= elev_mass
+
+	var com_outside: bool = (
+		com_x < min_sx - FOOTING_MARGIN
+		or com_x > max_sx + FOOTING_MARGIN
+		or com_z < min_sz - FOOTING_MARGIN
+		or com_z > max_sz + FOOTING_MARGIN
+	)
+	var orig_supports: int = _comp_init_supports[orig_cid] if (orig_cid >= 0 and orig_cid < _comp_init_supports.size()) else support_blocks.size()
+	var min_req: int = maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO)))
+	var support_loss: bool = (orig_supports >= 4) and (support_blocks.size() < min_req)
+
+	if not com_outside and not support_loss:
+		return
+
+	_snap_over_supports(support_blocks, snap_seen, snap_jids)
+
+
+# The joints that hold a piece onto its support blocks: everything above or beside them.
+func _snap_over_supports(support_blocks: Array[int], snap_seen: PackedByteArray, snap_jids: PackedInt32Array) -> void:
+	for sbi in support_blocks:
+		var sy := _n_y[sbi]
+		for jid in _n_adj[sbi]:
+			if snap_seen[jid] == 1 or _j_intact[jid] == 0:
+				continue
+			var other := _j_b[jid] if _j_a[jid] == sbi else _j_a[jid]
+			if _n_static[other] == 1:
+				continue
+			if _n_y[other] > sy + 0.05 or _j_vert[jid] == 0:
+				snap_seen[jid] = 1
+				snap_jids.append(jid)
 
 
 # =========================================================================
@@ -1798,6 +1969,902 @@ func _build_island_dict_dense(chunk_indices: PackedInt32Array, snapped_joints: A
 		"pivot_point": pivot_point,
 		"tip_axis": tip_axis,
 	}
+
+
+# =========================================================================
+# Regional solve: a big building pays for what a blast changed, not for itself
+# =========================================================================
+#
+# The whole-building solve recomputes every block of the building for every wave. That
+# is right for a tower of a few hundred blocks and hopeless for one connected world of
+# fourteen thousand. A building of `regional_min_nodes` blocks or more is solved from
+# the state the last solve left instead:
+#
+#   1. Cantilever distance is a shortest path from the anchors, so a removal is a
+#      shortest-path deletion (Ramalingam & Reps): only the blocks whose every tight
+#      path ran through what was removed are recomputed. A block left with no path at
+#      all is exactly a block that has come loose, so the same pass finds the islands
+#      without walking the building. However far the support has to re-route, the pass
+#      follows it: a tower cut at its foot is recomputed to its top.
+#   2. Every block hands its load to its supports, and one joint carries one block's
+#      share (`_j_from`). A change is passed on as a difference: the blocks whose
+#      supports changed re-send, whoever then holds a different load re-sends in turn,
+#      top-down as the full solve does, until the difference is under
+#      `regional_tolerance` of the receiver's own load. A pillar that takes its dead
+#      neighbour's load carries it all the way to the ground; a hole in a wall dies
+#      out in a few blocks.
+#   3. Only a joint whose load was rewritten can have become overloaded, so only those
+#      are looked at for the next wave.
+#
+# What is not finished when a solve ends stays on the building's `_comp_dirty` list and
+# is picked up by the next solve of that building.
+
+func _is_regional(component_ids: PackedInt32Array) -> bool:
+	if _regional_min_nodes <= 0:
+		return false
+	for cid in component_ids:
+		if cid >= 0 and cid < _comp_members.size() and _comp_members[cid].size() >= _regional_min_nodes:
+			return true
+	return false
+
+
+## What the last solve cost, in blocks. `regional` says which solve ran; the counts are
+## zero for a whole-building solve. `cd_recomputed` blocks had their support path looked
+## up again, `reflowed` re-sent their load, `detached` came loose.
+func get_last_solve_stats() -> Dictionary:
+	return {
+		"regional": _stat_regional,
+		"cd_recomputed": _stat_cd_recomputed,
+		"reflowed": _stat_reflowed,
+		"detached": _stat_detached,
+	}
+
+
+func _reset_stats(regional: bool) -> void:
+	_stat_regional = regional
+	_stat_cd_recomputed = 0
+	_stat_reflowed = 0
+	_stat_detached = 0
+
+
+# A whole-building solve rewrote these buildings from scratch.
+func _note_whole_solve(component_ids: PackedInt32Array) -> void:
+	_touched_all = true
+	for cid in component_ids:
+		if cid >= 0 and cid < _comp_dirty.size():
+			(_comp_dirty[cid] as Array).clear()
+
+
+func _touch(ni: int) -> void:
+	if _track_touched and _touched_mask[ni] == 0:
+		_touched_mask[ni] = 1
+		_touched.append(ni)
+
+
+func _mark_dirty(ni: int) -> void:
+	var cid := _n_comp_id[ni]
+	if cid >= 0:
+		(_comp_dirty[cid] as Array).append(ni)
+
+
+# Empty the to-do lists of `component_ids`: every live block on them, once.
+func _take_dirty(component_ids: PackedInt32Array) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	var seen: Dictionary = {}
+	for cid in component_ids:
+		if cid < 0 or cid >= _comp_dirty.size():
+			continue
+		var lst: Array = _comp_dirty[cid]
+		if lst.is_empty():
+			continue
+		for n_var in lst:
+			var ni: int = n_var
+			if _n_alive[ni] == 0 or seen.has(ni):
+				continue
+			seen[ni] = true
+			out.append(ni)
+		lst.clear()
+	return out
+
+
+# Take the share a joint was carrying back off the block it landed on, and forget it.
+func _reg_drop_joint_flow(jid: int) -> void:
+	var from := _j_from[jid]
+	if from == 0:
+		return
+	var recv := _j_b[jid] if from == 1 else _j_a[jid]
+	if _n_alive[recv] == 1 and _n_static[recv] == 0:
+		if _j_tension[jid] == 1:
+			_n_load[recv] -= _j_load[jid]
+		elif _n_ground[recv] == 0:
+			_n_load[recv] -= _j_load[jid]
+			if _j_vert[jid] == 0:
+				_n_moment[recv] -= _j_moment[jid]
+		_touch(recv)
+	_j_load[jid] = 0.0
+	_j_moment[jid] = 0.0
+	_j_tension[jid] = 0
+	_j_from[jid] = 0
+
+
+# Everything a set of deaths and snapped joints changes about who is held up.
+# `dead` are already out of the graph (not alive, joints severed); `snapped_jids` are
+# already broken. Recomputes the cantilever distance of the blocks that lost their path,
+# takes out the ones left with none, and queues every block whose hand-on is now stale.
+# Returns the islands that came loose.
+func _reg_detach(
+	dead: PackedInt32Array,
+	snapped_jids: PackedInt32Array,
+	snapped_joints: Array[Dictionary],
+	all_detached_ids: Array[String]
+) -> Array[Dictionary]:
+	var islands: Array[Dictionary] = []
+	var cand: Array[int] = []
+	var glass_cand: Array[int] = []
+
+	for d in dead:
+		_touch(d)
+		for jid in _n_adj[d]:
+			_reg_drop_joint_flow(jid)
+			var nb := _j_b[jid] if _j_a[jid] == d else _j_a[jid]
+			if _n_alive[nb] == 0:
+				continue
+			_mark_dirty(nb)
+			if _n_glass[nb] == 1:
+				glass_cand.append(nb)
+			elif _j_glass[jid] == 0:
+				cand.append(nb)
+	for jid in snapped_jids:
+		_reg_drop_joint_flow(jid)
+		for end_i in range(2):
+			var e := _j_a[jid] if end_i == 0 else _j_b[jid]
+			if _n_alive[e] == 0:
+				continue
+			_touch(e)
+			_mark_dirty(e)
+			if _n_glass[e] == 1:
+				glass_cand.append(e)
+			elif _j_glass[jid] == 0:
+				cand.append(e)
+
+	# --- 1. Who lost every tight path to an anchor (Ramalingam & Reps, phase 1).
+	# A block keeps its distance while one live neighbour that is not itself affected
+	# still reaches it at that distance. A block that was never held (distance
+	# unreached: something authored floating) falls with whatever it leaned on.
+	var aff := PackedByteArray()
+	aff.resize(_node_count)
+	var aff_list := PackedInt32Array()
+	var head := 0
+	while head < cand.size():
+		var v: int = cand[head]
+		head += 1
+		if aff[v] == 1 or _n_alive[v] == 0 or _n_anchor[v] == 1 or _n_glass[v] == 1:
+			continue
+		var v_cd := _n_cd[v]
+		var v_y := _n_y[v]
+		var v_x := _n_x[v]
+		var v_z := _n_z[v]
+		var held := false
+		if v_cd < _CD_UNREACHED:
+			for jid in _n_adj[v]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+					continue
+				var u := _j_b[jid] if _j_a[jid] == v else _j_a[jid]
+				if _n_alive[u] == 0 or aff[u] == 1 or _n_glass[u] == 1:
+					continue
+				var w: float
+				if _j_vert[jid] == 1:
+					w = 0.0 if v_y > _n_y[u] + 0.05 else 0.45
+				else:
+					var ddx := v_x - _n_x[u]
+					var ddz := v_z - _n_z[u]
+					w = maxf(sqrt(ddx * ddx + ddz * ddz), 0.25)
+				if _n_cd[u] + w <= v_cd + _CD_TIGHT_TOL:
+					held = true
+					break
+		if held:
+			continue
+		aff[v] = 1
+		aff_list.append(v)
+		# Whoever may have been reached through v has to be looked at again.
+		for jid in _n_adj[v]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+				continue
+			var c := _j_b[jid] if _j_a[jid] == v else _j_a[jid]
+			if _n_alive[c] == 0 or aff[c] == 1 or _n_anchor[c] == 1 or _n_glass[c] == 1:
+				continue
+			var w: float
+			if _j_vert[jid] == 1:
+				w = 0.0 if _n_y[c] > v_y + 0.05 else 0.45
+			else:
+				var ddx := _n_x[c] - v_x
+				var ddz := _n_z[c] - v_z
+				w = maxf(sqrt(ddx * ddx + ddz * ddz), 0.25)
+			if v_cd + w <= _n_cd[c] + _CD_TIGHT_TOL:
+				cand.append(c)
+
+	# --- 2. Their new distance, from the unaffected blocks around them (phase 2).
+	var unsup: Array[int] = []
+	var un_mask := PackedByteArray()
+	un_mask.resize(_node_count)
+	if not aff_list.is_empty():
+		_stat_cd_recomputed += aff_list.size()
+		var heap_idx := PackedInt32Array()
+		var heap_d := PackedFloat32Array()
+		for v in aff_list:
+			var v_y := _n_y[v]
+			var v_x := _n_x[v]
+			var v_z := _n_z[v]
+			var best := INF
+			for jid in _n_adj[v]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+					continue
+				var u := _j_b[jid] if _j_a[jid] == v else _j_a[jid]
+				if _n_alive[u] == 0 or aff[u] == 1 or _n_glass[u] == 1:
+					continue
+				var w: float
+				if _j_vert[jid] == 1:
+					w = 0.0 if v_y > _n_y[u] + 0.05 else 0.45
+				else:
+					var ddx := v_x - _n_x[u]
+					var ddz := v_z - _n_z[u]
+					w = maxf(sqrt(ddx * ddx + ddz * ddz), 0.25)
+				var cand_d := _n_cd[u] + w
+				if cand_d < best:
+					best = cand_d
+			_n_cd[v] = best
+			_touch(v)
+			if best < _CD_UNREACHED:
+				_heap_push_i(heap_idx, heap_d, v, best)
+		var settled := PackedByteArray()
+		settled.resize(_node_count)
+		while not heap_idx.is_empty():
+			var cur := _heap_pop_i(heap_idx, heap_d)
+			if settled[cur] == 1:
+				continue
+			settled[cur] = 1
+			var cx := _n_x[cur]
+			var cy := _n_y[cur]
+			var cz := _n_z[cur]
+			var cur_d := _n_cd[cur]
+			for jid in _n_adj[cur]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+					continue
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if aff[nb] == 0 or settled[nb] == 1:
+					continue
+				var step: float
+				if _j_vert[jid] == 1:
+					step = 0.0 if _n_y[nb] > cy + 0.05 else 0.45
+				else:
+					var ddx := _n_x[nb] - cx
+					var ddz := _n_z[nb] - cz
+					step = maxf(sqrt(ddx * ddx + ddz * ddz), 0.25)
+				var cand_d := cur_d + step
+				if cand_d < _n_cd[nb] - 0.0001:
+					_n_cd[nb] = cand_d
+					_heap_push_i(heap_idx, heap_d, nb, cand_d)
+
+		for v in aff_list:
+			if _n_cd[v] >= _CD_UNREACHED:
+				un_mask[v] = 1
+				unsup.append(v)
+				for jid in _n_adj[v]:
+					if _j_intact[jid] == 0 or _j_glass[jid] == 0:
+						continue
+					var g := _j_b[jid] if _j_a[jid] == v else _j_a[jid]
+					if _n_alive[g] == 1 and _n_glass[g] == 1:
+						glass_cand.append(g)
+			else:
+				# Its supports, and what it is a support for, are judged by its distance.
+				_mark_dirty(v)
+				for jid in _n_adj[v]:
+					if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+						continue
+					var nb := _j_b[jid] if _j_a[jid] == v else _j_a[jid]
+					if _n_alive[nb] == 1:
+						_mark_dirty(nb)
+
+	# --- 3. Glass stays while it has a standing frame within two panes.
+	if not glass_cand.is_empty():
+		var first_hop := glass_cand.size()
+		for i in range(first_hop):
+			var g: int = glass_cand[i]
+			for jid in _n_adj[g]:
+				if _j_intact[jid] == 0:
+					continue
+				var nb := _j_b[jid] if _j_a[jid] == g else _j_a[jid]
+				if _n_alive[nb] == 1 and _n_glass[nb] == 1:
+					glass_cand.append(nb)
+		var g_seen: Dictionary = {}
+		var g_loose: Array[int] = []
+		for g in glass_cand:
+			if g_seen.has(g) or _n_alive[g] == 0:
+				continue
+			g_seen[g] = true
+			var held := _glass_on_frame(g, un_mask)
+			if not held:
+				for jid in _n_adj[g]:
+					if _j_intact[jid] == 0:
+						continue
+					var nb := _j_b[jid] if _j_a[jid] == g else _j_a[jid]
+					if _n_alive[nb] == 1 and _n_glass[nb] == 1 and _glass_on_frame(nb, un_mask):
+						held = true
+						break
+			if not held:
+				g_loose.append(g)
+		for g in g_loose:
+			un_mask[g] = 1
+			unsup.append(g)
+
+	if unsup.is_empty():
+		return islands
+
+	# --- 4. What came loose, in connected pieces cut to chunk size.
+	_stat_detached += unsup.size()
+	var visited := PackedByteArray()
+	visited.resize(_node_count)
+	for start in unsup:
+		if visited[start] == 1:
+			continue
+		var comp: Array[int] = [start]
+		visited[start] = 1
+		var c_head := 0
+		while c_head < comp.size():
+			var cur: int = comp[c_head]
+			c_head += 1
+			for jid in _n_adj[cur]:
+				if _j_intact[jid] == 0:
+					continue
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if un_mask[nb] == 0 or visited[nb] == 1:
+					continue
+				visited[nb] = 1
+				comp.append(nb)
+		for chunk_indices: PackedInt32Array in _split_large_island_dense(PackedInt32Array(comp), _max_chunk_blocks):
+			islands.append(_build_island_dict_dense(chunk_indices, snapped_joints))
+			for ci in chunk_indices:
+				all_detached_ids.append(_idx_to_id[ci])
+
+	for ci in unsup:
+		_n_alive[ci] = 0
+		_n_stress[ci] = 0.0
+	for ci in unsup:
+		_touch(ci)
+		for jid in _n_adj[ci]:
+			_reg_drop_joint_flow(jid)
+			var nb := _j_b[jid] if _j_a[jid] == ci else _j_a[jid]
+			if _n_alive[nb] == 1:
+				_mark_dirty(nb)
+		_sever_node_joints(ci)
+	return islands
+
+
+# A pane has a frame while one of its joints reaches a standing non-glass block.
+func _glass_on_frame(g: int, un_mask: PackedByteArray) -> bool:
+	for jid in _n_adj[g]:
+		if _j_intact[jid] == 0:
+			continue
+		var nb := _j_b[jid] if _j_a[jid] == g else _j_a[jid]
+		if _n_alive[nb] == 1 and _n_glass[nb] == 0 and un_mask[nb] == 0:
+			return true
+	return false
+
+
+func _flow_key(ni: int) -> int:
+	var cd_now := _n_cd[ni]
+	var cd_q: int = _SORT_CD_MAX if cd_now >= 2000.0 else int(cd_now * 65536.0)
+	return _n_sort_base[ni] | (cd_q << _SORT_IDX_BITS)
+
+
+func _note_wrote(ni: int) -> void:
+	if _rf_wrote_mask[ni] == 0:
+		_rf_wrote_mask[ni] = 1
+		_rf_wrote.append(ni)
+
+
+# Re-send the load of `seeds`, and of whoever that changes, then bring the stress of
+# every block it touched up to date. Joints that were given a load go on `check`.
+func _reg_reflow(seeds: PackedInt32Array, check: PackedInt32Array) -> void:
+	_rf_done = PackedByteArray()
+	_rf_done.resize(_node_count)
+	_rf_queued = PackedByteArray()
+	_rf_queued.resize(_node_count)
+	_rf_wrote_mask = PackedByteArray()
+	_rf_wrote_mask.resize(_node_count)
+	_rf_wrote = PackedInt32Array()
+	_rf_heap = PackedInt64Array()
+	_rf_check = check
+
+	var keys := PackedInt64Array()
+	for ni in seeds:
+		_note_wrote(ni)
+		if _n_alive[ni] == 0 or _n_static[ni] == 1 or _n_ground[ni] == 1 or _n_glass[ni] == 1:
+			continue
+		keys.append(_flow_key(ni))
+	keys.sort()
+	# Hanging blocks first and bottom-up, as the full solve does: what hangs off a block
+	# is part of the load that block sends on.
+	for key in keys:
+		var ni: int = key & _SORT_IDX_MASK
+		if _reflow_node(ni, true) == 2:
+			_rf_done[ni] = 1
+	for key in keys:
+		var ni: int = key & _SORT_IDX_MASK
+		if _rf_done[ni] == 0 and _rf_queued[ni] == 0:
+			_rf_queued[ni] = 1
+			_kheap_push(_rf_heap, key)
+	# Then top-down. A block's key is above every block it sends to, so it is popped
+	# after all the load it is going to receive has arrived.
+	while not _rf_heap.is_empty():
+		var key := _kheap_pop(_rf_heap)
+		var ni: int = key & _SORT_IDX_MASK
+		if _rf_done[ni] == 1:
+			continue
+		_rf_done[ni] = 1
+		_reflow_node(ni, false)
+
+	var glass_nodes: Array[int] = []
+	for t in _rf_wrote:
+		if _n_alive[t] == 0:
+			continue
+		if _n_glass[t] == 1:
+			# A pane whose joint just broke: its stress is what its other joints carry.
+			glass_nodes.append(t)
+			continue
+		var max_s := 0.0
+		for jid in _n_adj[t]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+				continue
+			var sr := _j_stress[jid]
+			if sr > max_s:
+				max_s = sr
+		_n_stress[t] = clampf(max_s, 0.0, 2.0)
+		_touch(t)
+	for t in _rf_wrote:
+		if _n_alive[t] == 0 or _n_glass[t] == 1:
+			continue
+		for jid in _n_adj[t]:
+			if _j_intact[jid] == 0 or _j_glass[jid] == 0:
+				continue
+			var ia := _j_a[jid]
+			var ib := _j_b[jid]
+			var frame_s := maxf(0.0 if _n_glass[ia] == 1 else _n_stress[ia], 0.0 if _n_glass[ib] == 1 else _n_stress[ib])
+			_j_stress[jid] = (frame_s * 0.95) / _j_bscale[jid]
+			check.append(jid)
+			var g := ia if _n_glass[ia] == 1 else ib
+			if _n_glass[g] == 1:
+				glass_nodes.append(g)
+	for g in glass_nodes:
+		if _n_alive[g] == 0:
+			continue
+		var max_gs := 0.0
+		for jid in _n_adj[g]:
+			if _j_intact[jid] == 0:
+				continue
+			max_gs = maxf(max_gs, _j_stress[jid])
+		_n_stress[g] = clampf(max_gs, 0.0, 2.0)
+		_touch(g)
+
+
+# Work out afresh where block `ni` sends its load, from the graph as it stands, and
+# pass the difference on. The rules are the full solve's (steps B.0 and B.1 of
+# _compute_stress_dense); keep the two in step.
+# Returns 0 when it did nothing, 1 when it sent its load down or sideways, 2 when the
+# block hangs. With `hanging_only`, a block that does not hang is left alone.
+func _reflow_node(ni: int, hanging_only: bool) -> int:
+	var my_y := _n_y[ni]
+	var my_cd := _n_cd[ni]
+	_rf_j.clear()
+	_rf_o.clear()
+	_rf_k.clear()
+	_rf_recv.clear()
+	var n_v := 0
+	var n_h := 0
+	var n_up := 0
+	# 1 a support below, 2 a support to the side, 3 something to hang from.
+	for jid in _n_adj[ni]:
+		if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+			continue
+		var other := _j_b[jid] if _j_a[jid] == ni else _j_a[jid]
+		if _n_alive[other] == 0:
+			continue
+		var other_cd := _n_cd[other]
+		var kind := 0
+		if _j_vert[jid] == 1:
+			var other_y := _n_y[other]
+			if other_y < my_y - 0.05:
+				if other_cd <= my_cd + 0.05:
+					kind = 1
+					n_v += 1
+			elif other_y > my_y + 0.05 and other_cd < my_cd - 0.05:
+				kind = 3
+				n_up += 1
+		elif other_cd < my_cd - 0.05:
+			kind = 2
+			n_h += 1
+		_rf_j.append(jid)
+		_rf_o.append(other)
+		_rf_k.append(kind)
+
+	var hanging := (n_v == 0 and n_h == 0 and n_up > 0)
+	if hanging_only and not hanging:
+		return 0
+
+	var use_v := false
+	var use_h := false
+	var v_scale := 1.0
+	if not hanging:
+		if my_cd <= 0.01 and n_v > 0:
+			use_v = true
+		elif n_v > 0 and n_h > 0:
+			use_v = true
+			use_h = true
+			v_scale = 0.55
+		elif n_v > 0:
+			use_v = true
+		elif n_h > 0:
+			use_h = true
+
+	# Take back what this block sent last time. A joint it now sends through that used
+	# to bring it load: stop counting that load as its own.
+	var n_j := _rf_j.size()
+	for i in range(n_j):
+		var jid := _rf_j[i]
+		var from := _j_from[jid]
+		if from == 0:
+			continue
+		var other := _rf_o[i]
+		var my_side := 1 if _j_a[jid] == ni else 2
+		if from == my_side:
+			if _n_static[other] == 0:
+				if _j_tension[jid] == 1:
+					_n_load[other] -= _j_load[jid]
+				elif _n_ground[other] == 0:
+					_n_load[other] -= _j_load[jid]
+					if _j_vert[jid] == 0:
+						_n_moment[other] -= _j_moment[jid]
+			_rf_recv.append(other)
+		else:
+			var kind := _rf_k[i]
+			if not ((kind == 1 and use_v) or (kind == 2 and use_h) or (kind == 3 and hanging)):
+				continue
+			_n_load[ni] -= _j_load[jid]
+			if _j_vert[jid] == 0 and _j_tension[jid] == 0:
+				_n_moment[ni] -= _j_moment[jid]
+			_mark_dirty(other)
+		_j_load[jid] = 0.0
+		_j_moment[jid] = 0.0
+		_j_stress[jid] = 0.0
+		_j_tension[jid] = 0
+		_j_from[jid] = 0
+
+	var my_load := _n_load[ni]
+	var my_moment := _n_moment[ni]
+	_n_flow_load[ni] = my_load
+	_n_flow_moment[ni] = my_moment
+	_stat_reflowed += 1
+	_note_wrote(ni)
+
+	if hanging:
+		# A hanging block hangs its own weight and what hangs off it, and nothing else:
+		# the full solve settles the hanging blocks before any load comes down on them.
+		var hang_load := _n_mass[ni]
+		var tw := 0.0
+		for i in range(n_j):
+			var jid := _rf_j[i]
+			if _rf_k[i] == 3:
+				tw += _j_tension_cap[jid]
+			elif _j_tension[jid] == 1 and _j_from[jid] != 0:
+				hang_load += _j_load[jid]
+		var inv_tw := 1.0 / maxf(tw, 0.01)
+		for i in range(n_j):
+			if _rf_k[i] != 3:
+				continue
+			var jid := _rf_j[i]
+			var other := _rf_o[i]
+			var share := hang_load * (_j_tension_cap[jid] * inv_tw)
+			_j_load[jid] = share
+			_j_tension[jid] = 1
+			_j_from[jid] = 1 if _j_a[jid] == ni else 2
+			if _n_static[other] == 0:
+				_n_load[other] += share
+			_j_stress[jid] = (share / _j_tension_cap[jid]) / _j_bscale[jid]
+			_rf_recv.append(other)
+			_rf_check.append(jid)
+	elif use_v or use_h:
+		var total_w := 0.0
+		if use_v:
+			for i in range(n_j):
+				if _rf_k[i] == 1:
+					total_w += _j_comp_cap[_rf_j[i]] * v_scale
+		if use_h:
+			for i in range(n_j):
+				if _rf_k[i] == 2:
+					total_w += _j_shear_cap[_rf_j[i]]
+		var inv_tw := 1.0 / maxf(total_w, 0.01)
+
+		if use_v:
+			for i in range(n_j):
+				if _rf_k[i] != 1:
+					continue
+				var jid := _rf_j[i]
+				var other := _rf_o[i]
+				var frac := (_j_comp_cap[jid] * v_scale) * inv_tw
+				var share := my_load * frac
+				_j_load[jid] = share
+				_j_moment[jid] = my_moment * frac
+				_j_from[jid] = 1 if _j_a[jid] == ni else 2
+				if _n_static[other] == 0 and _n_ground[other] == 0:
+					_n_load[other] += share
+				_j_stress[jid] = (share / _j_comp_cap[jid]) / _j_bscale[jid]
+				_rf_recv.append(other)
+				_rf_check.append(jid)
+
+		if use_h:
+			var my_x := _n_x[ni]
+			var my_z := _n_z[ni]
+			var init_cd := _n_init_cd[ni]
+			var lever := 1.0 + maxf(my_cd, 0.5) * 0.45
+			for i in range(n_j):
+				if _rf_k[i] != 2:
+					continue
+				var jid := _rf_j[i]
+				var other := _rf_o[i]
+				var frac := _j_shear_cap[jid] * inv_tw
+				var share := my_load * frac
+				var ddx := my_x - _n_x[other]
+				var ddz := my_z - _n_z[other]
+				var step_h := maxf(sqrt(ddx * ddx + ddz * ddz), 0.35)
+				var tm := my_moment * frac + share * step_h
+				_j_load[jid] = share
+				_j_moment[jid] = tm
+				_j_from[jid] = 1 if _j_a[jid] == ni else 2
+				if _n_static[other] == 0 and _n_ground[other] == 0:
+					_n_load[other] += share
+					_n_moment[other] += tm
+				var load_sr := ((share * lever + tm * 0.90) / _j_shear_cap[jid]) / _j_bscale[jid]
+				var max_c := _j_max_cant[jid]
+				var cant_sr := 0.0
+				if my_cd > init_cd + 0.45:
+					cant_sr = my_cd / maxf(max_c, init_cd + 0.45)
+				_j_stress[jid] = maxf(load_sr, cant_sr)
+				_rf_recv.append(other)
+				_rf_check.append(jid)
+
+	# Whoever now holds a load that differs enough from the one it last sent on re-sends.
+	var tol := _regional_tolerance
+	for r in _rf_recv:
+		_note_wrote(r)
+		if _n_alive[r] == 0 or _n_static[r] == 1 or _n_ground[r] == 1 or _n_glass[r] == 1:
+			continue
+		var r_load := _n_load[r]
+		var dl := absf(r_load - _n_flow_load[r])
+		var dm := absf(_n_moment[r] - _n_flow_moment[r])
+		if dl > tol * maxf(r_load, 0.25) or dm > tol * maxf(absf(_n_moment[r]), maxf(r_load * 0.5, 0.25)):
+			if _rf_done[r] == 1:
+				# It has already sent this pass: next pass, or next solve.
+				_mark_dirty(r)
+			elif _rf_queued[r] == 0:
+				_rf_queued[r] = 1
+				_kheap_push(_rf_heap, _flow_key(r))
+	return 2 if hanging else 1
+
+
+# Re-send until nothing is waiting, a few passes at most (a pass leaves work behind
+# only where the top-down order could not be kept).
+func _reg_settle(component_ids: PackedInt32Array, check: PackedInt32Array, starts: PackedInt32Array) -> void:
+	for _pass in range(_REG_SETTLE_PASSES):
+		var seeds := _take_dirty(component_ids)
+		if seeds.is_empty():
+			return
+		starts.append_array(seeds)
+		_reg_reflow(seeds, check)
+
+
+# The fracture waves of a regional solve: _solve_fracture_waves() with "the whole
+# building" replaced by "what the last wave changed".
+func _reg_fracture_waves(
+	component_ids: PackedInt32Array,
+	max_waves: int,
+	all_detached_ids: Array[String]
+) -> Array[Dictionary]:
+	var fracture_waves: Array[Dictionary] = []
+	var joint_seen := PackedInt32Array()
+	joint_seen.resize(_joint_count)
+	var stamp := 0
+	# Overloaded joints a wave left standing (under that wave's peak band).
+	var carry := PackedInt32Array()
+	var starts := PackedInt32Array()
+	var no_dead := PackedInt32Array()
+
+	for wave_idx in range(1, max_waves + 1):
+		if _cancel_requested:
+			return fracture_waves
+		var check := carry
+		carry = PackedInt32Array()
+		_reg_settle(component_ids, check, starts)
+
+		stamp += 1
+		var overloaded := PackedInt32Array()
+		var max_stress := 0.0
+		for jid in check:
+			if joint_seen[jid] == stamp:
+				continue
+			joint_seen[jid] = stamp
+			if _j_intact[jid] == 0:
+				continue
+			var sr := _j_stress[jid]
+			var is_g := (_j_glass[jid] == 1)
+			if (not is_g and sr > 1.0) or (is_g and sr > 0.75):
+				overloaded.append(jid)
+				if not is_g and sr > max_stress:
+					max_stress = sr
+
+		var snapped_joints: Array[Dictionary] = []
+		var snapped_jids := PackedInt32Array()
+		if overloaded.is_empty():
+			for jid in _reg_find_overturning(starts):
+				if _j_intact[jid] == 0:
+					continue
+				_j_intact[jid] = 0
+				_j_stress[jid] = 1.65
+				snapped_jids.append(jid)
+				snapped_joints.append({
+					"joint_id": jid,
+					"a": _idx_to_id[_j_a[jid]],
+					"b": _idx_to_id[_j_b[jid]],
+					"midpoint": Vector3(_j_mx[jid], _j_my[jid], _j_mz[jid]),
+					"stress_ratio": 1.65,
+					"mode": "overturn",
+				})
+			if snapped_joints.is_empty():
+				break
+		else:
+			# Snap the peak-stress band so fractures propagate outward in timed waves.
+			var snap_threshold: float = maxf(1.0, max_stress * 0.82)
+			for jid in overloaded:
+				var sr := _j_stress[jid]
+				var is_g := (_j_glass[jid] == 1)
+				var is_t := (_j_tension[jid] == 1)
+				if not ((is_g and sr >= 0.75) or is_t or (not is_g and sr >= snap_threshold)):
+					carry.append(jid)
+					continue
+				_j_intact[jid] = 0
+				snapped_jids.append(jid)
+				var mode: String = "glass" if is_g else ("tension" if is_t else ("compression" if _j_vert[jid] == 1 else "cantilever"))
+				snapped_joints.append({
+					"joint_id": jid,
+					"a": _idx_to_id[_j_a[jid]],
+					"b": _idx_to_id[_j_b[jid]],
+					"midpoint": Vector3(_j_mx[jid], _j_my[jid], _j_mz[jid]),
+					"stress_ratio": sr,
+					"mode": mode,
+				})
+			if snapped_joints.is_empty():
+				break
+
+		var detached_islands := _reg_detach(no_dead, snapped_jids, snapped_joints, all_detached_ids)
+		fracture_waves.append({
+			"wave_index": wave_idx,
+			"delay_sec": _wave_delay_step * float(wave_idx),
+			"snapped_joints": snapped_joints,
+			"detached_islands": detached_islands,
+		})
+
+	# Bring the stress up to date with whatever the last wave did. A joint still over
+	# its limit (the waves ran out) goes back on the list, for the next solve to break.
+	if not _cancel_requested:
+		var check := carry
+		_reg_settle(component_ids, check, starts)
+		for jid in check:
+			if _j_intact[jid] == 0:
+				continue
+			var sr := _j_stress[jid]
+			var is_g := (_j_glass[jid] == 1)
+			if (not is_g and sr > 1.0) or (is_g and sr > 0.75):
+				if _n_alive[_j_a[jid]] == 1:
+					_mark_dirty(_j_a[jid])
+				if _n_alive[_j_b[jid]] == 1:
+					_mark_dirty(_j_b[jid])
+	return fracture_waves
+
+
+# The overturning test for the pieces that hold `starts`. A piece is walked only up to
+# _OVERTURN_PIECE_CAP blocks: a bigger one cannot be tipped by what one blast removes,
+# so it is only asked whether its building has lost most of its footing.
+func _reg_find_overturning(starts: PackedInt32Array) -> PackedInt32Array:
+	var piece_of := PackedInt32Array()
+	piece_of.resize(_node_count)
+	var snap_seen := PackedByteArray()
+	snap_seen.resize(_joint_count)
+	var snap_jids := PackedInt32Array()
+	var big_cids: Dictionary = {}
+	var piece := 0
+
+	for start in starts:
+		if piece_of[start] != 0 or _n_alive[start] == 0 or _n_static[start] == 1 or _n_glass[start] == 1:
+			continue
+		piece += 1
+		var comp: Array[int] = [start]
+		piece_of[start] = piece
+		var head := 0
+		var is_big := false
+		while head < comp.size() and not is_big:
+			if comp.size() > _OVERTURN_PIECE_CAP:
+				is_big = true
+				break
+			var cur: int = comp[head]
+			head += 1
+			for jid in _n_adj[cur]:
+				if _j_intact[jid] == 0 or _j_glass[jid] == 1:
+					continue
+				var nb := _j_b[jid] if _j_a[jid] == cur else _j_a[jid]
+				if _n_alive[nb] == 0 or _n_static[nb] == 1 or _n_glass[nb] == 1:
+					continue
+				var p := piece_of[nb]
+				if p == piece:
+					continue
+				if p != 0:
+					# Reached a walk that was cut short: this is that same big piece.
+					is_big = true
+					break
+				piece_of[nb] = piece
+				comp.append(nb)
+		if is_big:
+			big_cids[_n_comp_id[start]] = true
+			continue
+		_overturn_piece(comp, _n_comp_id[start], snap_seen, snap_jids)
+
+	for cid_var in big_cids:
+		var cid: int = cid_var
+		if cid < 0 or cid >= _comp_init_supports.size():
+			continue
+		var orig_supports := _comp_init_supports[cid]
+		if orig_supports < 4:
+			continue
+		var standing: Array[int] = []
+		for sbi in _comp_support_nodes[cid]:
+			if _n_alive[sbi] == 1:
+				standing.append(sbi)
+		if standing.size() < maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO))):
+			_snap_over_supports(standing, snap_seen, snap_jids)
+	return snap_jids
+
+
+static func _kheap_push(heap: PackedInt64Array, key: int) -> void:
+	var idx := heap.size()
+	heap.append(key)
+	while idx > 0:
+		var parent := (idx - 1) >> 1
+		if heap[parent] >= key:
+			break
+		heap[idx] = heap[parent]
+		idx = parent
+	heap[idx] = key
+
+
+# Largest key out.
+static func _kheap_pop(heap: PackedInt64Array) -> int:
+	var top := heap[0]
+	var last_idx := heap.size() - 1
+	var last := heap[last_idx]
+	heap.resize(last_idx)
+	if last_idx == 0:
+		return top
+	var idx := 0
+	while true:
+		var child := (idx << 1) + 1
+		if child >= last_idx:
+			break
+		if child + 1 < last_idx and heap[child + 1] > heap[child]:
+			child += 1
+		if last >= heap[child]:
+			break
+		heap[idx] = heap[child]
+		idx = child
+	heap[idx] = last
+	return top
 
 
 # =========================================================================

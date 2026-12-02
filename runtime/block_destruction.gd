@@ -56,6 +56,11 @@ var _async_fracture: bool = false
 var _predictions: Dictionary = {}
 var _predictive_hits: int = 0
 var _predictive_misses: int = 0
+var _last_blast_profile: Dictionary = {}
+## "defer_scorch": char marks wait here (block id -> amount) for apply_deferred_scorch().
+var _defer_scorch: bool = false
+var _pending_scorch: Dictionary = {}
+var _pending_scorch_frame: int = -1
 ## continuation id (int) -> {id, task_id, component_ids, versions, clone, origin,
 ## started_usec, result}: cold blasts whose waves a worker is still solving.
 var _continuations: Dictionary = {}
@@ -103,6 +108,10 @@ var _hidden_unmerged: Array[Dictionary] = []
 ##        "max_fracture_waves": int
 ##        "async_fracture": bool (default false): solve a cold blast's waves on a
 ##            worker; needs defer_fracture_waves, and poll_fracture_results() each tick
+##        "defer_scorch": bool (default false): a blast removes blocks at once but
+##            leaves its char marks for a later frame (apply_deferred_scorch(), which
+##            poll_fracture_results() also calls). Painting them is most of what a blast
+##            costs the mesh, and nobody sees a char mark arrive one frame late.
 ##   2. setup(registry: BlockRegistry, world_root: Node3D, ground_y: float = 0.0,
 ##            anchor_checker: Callable = Callable())
 func setup(
@@ -147,6 +156,9 @@ func setup(
 		_index_block(block)
 
 	_snapshot_merged_bodies()
+	# Find the merged meshes now too: the first blast otherwise pays for a walk of the
+	# whole tree under the root (20 ms in a 37,000-node world).
+	_world_mesh_indices()
 
 	if _use_structural_fea:
 		_structural_solver = BlockStructuralSolver.new()
@@ -462,6 +474,15 @@ func cancel_all_predictions() -> void:
 	_abandoned_tasks.clear()
 
 
+## Where the main thread's time went in the last blast, in milliseconds: `damage_ms`
+## (finding and hurting blocks), `solve_ms` (the structural solve this thread had to do),
+## `mesh_ms`, `collision_ms`, `nodes_ms` (blocks that are not in a merged mesh),
+## `registry_ms`, `total_ms`; plus `removed` and `scorched` block counts. For a HUD or a
+## profiler; empty before the first blast.
+func get_last_blast_profile() -> Dictionary:
+	return _last_blast_profile
+
+
 func get_prediction_stats() -> Dictionary:
 	return {
 		"hits": _predictive_hits,
@@ -487,6 +508,7 @@ func get_pending_fracture_count() -> int:
 ## blast's waves cover both.
 func poll_fracture_results() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
+	apply_deferred_scorch()
 	_reap_abandoned_tasks()
 	if _continuations.is_empty():
 		return out
@@ -507,6 +529,30 @@ func poll_fracture_results() -> Array[Dictionary]:
 		if not delta_map.is_empty():
 			BlockMeshMerger.tint_blocks(_world_root, delta_map)
 	return out
+
+
+## Paint the char marks "defer_scorch" held back, and return how many blocks were
+## painted. Does nothing in the frame of the blast that queued them unless `force`:
+## the point is to keep them out of that frame. A block destroyed since is skipped.
+func apply_deferred_scorch(force: bool = false) -> int:
+	if _pending_scorch.is_empty():
+		return 0
+	if not force and Engine.get_process_frames() == _pending_scorch_frame:
+		return 0
+	var todo: Dictionary = _pending_scorch
+	_pending_scorch = {}
+	for bid in todo.keys():
+		if _destroyed.has(bid):
+			todo.erase(bid)
+	if todo.is_empty() or _world_root == null or not is_instance_valid(_world_root):
+		return 0
+	BlockMeshMerger.apply_batch_updates(_world_root, [], todo, {}, _world_mesh_indices())
+	return todo.size()
+
+
+## How many blocks are waiting for their char mark ("defer_scorch").
+func get_pending_scorch_count() -> int:
+	return _pending_scorch.size()
 
 
 ## poll_fracture_results(), but waits for every pending solve first. For callers that
@@ -700,6 +746,7 @@ static func _stress_to_heatmap_color(stress: float) -> Color:
 func reset_all() -> void:
 	cancel_all_predictions()
 	_last_stress_colors.clear()
+	_pending_scorch.clear()
 	# 1. Restore HP, clear destroyed set & stress overlay flag, reset FEA solver
 	for bid: String in _entries:
 		var entry: Dictionary = _entries[bid]
@@ -828,6 +875,7 @@ func _execute_blast(
 	if _collision_snapshots.is_empty():
 		_snapshot_merged_bodies()
 
+	var t_start := Time.get_ticks_usec()
 	var outer_radius: float = radius * maxf(scorch_mult, 1.0)
 	var candidates: Array[String] = _query_sphere(origin, outer_radius)
 
@@ -866,6 +914,7 @@ func _execute_blast(
 			scorch_map[bid] = maxf(float(scorch_map.get(bid, 0.0)), rim_amt)
 
 	# 2. Structural collapse (Loose-FEA solver or legacy pure-connectivity BFS)
+	var t_damage := Time.get_ticks_usec()
 	var collapsed_blocks: Array[Block] = []
 	var collapsed_set: Dictionary = {}
 	var immediate_islands: Array[Dictionary] = []
@@ -924,6 +973,10 @@ func _execute_blast(
 			collapsed_set[cb.block_id] = true
 
 	# 3. Apply world mutations (mesh hide/scorch, collision removal, unmerged nodes, registry)
+	var t_solve := Time.get_ticks_usec()
+	var t_mesh := t_solve
+	var t_collision := t_solve
+	var t_nodes := t_solve
 	var all_removed_blocks: Array[Block] = []
 	all_removed_blocks.append_array(direct_destroyed)
 	all_removed_blocks.append_array(collapsed_blocks)
@@ -942,14 +995,37 @@ func _execute_blast(
 
 	if _world_root != null and is_instance_valid(_world_root):
 		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
-		if not all_removed_ids.is_empty() or not scorch_map.is_empty() or not delta_tints.is_empty():
-			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_map, delta_tints, _world_mesh_indices())
+		var scorch_now: Dictionary = scorch_map
+		if _defer_scorch and not scorch_map.is_empty():
+			for sid in scorch_map:
+				_pending_scorch[sid] = maxf(float(_pending_scorch.get(sid, 0.0)), float(scorch_map[sid]))
+			_pending_scorch_frame = Engine.get_process_frames()
+			scorch_now = {}
+		if not all_removed_ids.is_empty() or not scorch_now.is_empty() or not delta_tints.is_empty():
+			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_now, delta_tints, _world_mesh_indices())
+		t_mesh = Time.get_ticks_usec()
+		t_collision = t_mesh
+		t_nodes = t_mesh
 		if not all_removed_ids.is_empty():
 			_remove_merged_collision_shapes(removed_set)
+			t_collision = Time.get_ticks_usec()
 			_hide_unmerged_block_nodes(all_removed_blocks)
+			t_nodes = Time.get_ticks_usec()
 
 	if _registry != null and is_instance_valid(_registry):
 		_registry.unregister_many(all_removed_ids)
+	var t_end := Time.get_ticks_usec()
+	_last_blast_profile = {
+		"damage_ms": float(t_damage - t_start) / 1000.0,
+		"solve_ms": float(t_solve - t_damage) / 1000.0,
+		"mesh_ms": float(t_mesh - t_solve) / 1000.0,
+		"collision_ms": float(t_collision - t_mesh) / 1000.0,
+		"nodes_ms": float(t_nodes - t_collision) / 1000.0,
+		"registry_ms": float(t_end - t_nodes) / 1000.0,
+		"total_ms": float(t_end - t_start) / 1000.0,
+		"removed": all_removed_ids.size(),
+		"scorched": scorch_map.size(),
+	}
 
 	return {
 		"destroyed_blocks": direct_destroyed,
@@ -1081,6 +1157,10 @@ func _clear_state() -> void:
 	_next_continuation_id = 1
 	_predictive_hits = 0
 	_predictive_misses = 0
+	_last_blast_profile = {}
+	_defer_scorch = false
+	_pending_scorch = {}
+	_pending_scorch_frame = -1
 	_world_root = null
 	_registry = null
 	_ground_y = 0.0
@@ -1128,6 +1208,8 @@ func _apply_config(cfg: Dictionary) -> void:
 		_max_fracture_waves = maxi(int(cfg["max_fracture_waves"]), 1)
 	if cfg.has("async_fracture"):
 		_async_fracture = bool(cfg["async_fracture"])
+	if cfg.has("defer_scorch"):
+		_defer_scorch = bool(cfg["defer_scorch"])
 
 
 func _index_block(block: Block) -> void:
