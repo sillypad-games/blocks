@@ -37,8 +37,13 @@ class Result:
 ## `prune_empty_roots`: when true, frees now-empty `Node3D` block roots whose
 ## absorbed StaticBody3D was their last child (skipping `cc_behavior_host`
 ## subtrees so animated behavior rigs keep their named part nodes).
+## `chunk_cell`: above 0, each group is also cut into one body per cube of that many
+## metres. For a world whose shapes get removed while it runs (destruction): the
+## physics server re-files EVERY shape of a body when one of them goes, so one body
+## holding a whole world makes each removal cost the world. Leave it 0 for a world
+## that only stands there: fewer bodies is fewer nodes.
 static func merge(root: Node3D, blocks: Array = [], skip_block_ids: Dictionary = {},
-		prune_empty_roots: bool = false) -> Result:
+		prune_empty_roots: bool = false, chunk_cell: float = 0.0) -> Result:
 	var res := Result.new()
 	if root == null or not root.is_inside_tree():
 		return res
@@ -58,6 +63,9 @@ static func merge(root: Node3D, blocks: Array = [], skip_block_ids: Dictionary =
 			if c is StaticBody3D and _eligible(c, skip_block_ids):
 				res.bodies_in += 1
 				var key := _group_key(c)
+				if chunk_cell > 0.0:
+					var at: Vector3 = (c as StaticBody3D).global_position / chunk_cell
+					key = "%s@%d_%d_%d" % [key, int(floorf(at.x)), int(floorf(at.y)), int(floorf(at.z))]
 				if not groups.has(key):
 					groups[key] = []
 				groups[key].append(c)
@@ -77,7 +85,7 @@ static func merge(root: Node3D, blocks: Array = [], skip_block_ids: Dictionary =
 			continue
 		var first: StaticBody3D = members[0]
 		var merged := StaticBody3D.new()
-		merged.name = "MergedCollision_%s" % str(key).replace(",", "_").replace(" ", "")
+		merged.name = "MergedCollision_%s" % str(key).replace(",", "_").replace(" ", "").replace("@", "_at_").replace("-", "m")
 		merged.collision_layer = first.collision_layer
 		merged.collision_mask = first.collision_mask
 		if first.is_in_group(STAIR_GROUP):

@@ -5,6 +5,8 @@ extends RefCounted
 ## Works with BlockVoxelSlicer, BlockMeshMerger (track_blocks=true), and
 ## BlockCollisionMerger to support:
 ##   - Radial blast damage with linear distance falloff and per-block HP
+##   - HP by thickness ("hp_by_thickness"): a thick block takes more blasts than a thin
+##     one of the same material, so a pillar outlasts the planks hung from it
 ##   - Indestructible / anchor immunity
 ##   - In-place merged-mesh hole punching (BlockMeshMerger.hide_blocks) and
 ##     blast-rim charring (BlockMeshMerger.scorch_blocks)
@@ -31,6 +33,14 @@ const GROUND_ANCHOR_TOLERANCE := 0.35
 const ADJACENCY_TOLERANCE := 0.18
 const COLLAPSE_SEED_MARGIN := 1.6
 const SPATIAL_CELL_SIZE := 4.0
+## The share of a blast's damage that reaches its rim ("edge_damage").
+const DEFAULT_EDGE_DAMAGE := 0.3
+## "hp_by_thickness": a block this thick (structural_thickness(), metres) has its
+## material's HP; twice as thick, twice the HP ("thickness_ref").
+const DEFAULT_THICKNESS_REF := 0.25
+## The least and the most a block's thickness can scale its material's HP by.
+const THICKNESS_HP_MIN_SCALE := 0.1
+const THICKNESS_HP_MAX_SCALE := 80.0
 
 var _world_root: Node3D = null
 var _registry: BlockRegistry = null
@@ -38,6 +48,11 @@ var _ground_y: float = 0.0
 var _support_radius: float = DEFAULT_SUPPORT_RADIUS
 var _max_collapse_depth: int = DEFAULT_MAX_COLLAPSE_DEPTH
 var _default_hp: float = DEFAULT_HP
+var _edge_damage: float = DEFAULT_EDGE_DAMAGE
+var _hp_by_thickness: bool = false
+var _thickness_ref: float = DEFAULT_THICKNESS_REF
+## material_id -> HP, the game's own table ("material_hp"); read before the built-in one.
+var _material_hp: Dictionary = {}
 var _anchor_checker: Callable = Callable()
 var _use_structural_fea: bool = true
 var _defer_fracture_waves: bool = false
@@ -56,6 +71,11 @@ var _async_fracture: bool = false
 var _predictions: Dictionary = {}
 var _predictive_hits: int = 0
 var _predictive_misses: int = 0
+var _last_blast_profile: Dictionary = {}
+## "defer_scorch": char marks wait here (block id -> amount) for apply_deferred_scorch().
+var _defer_scorch: bool = false
+var _pending_scorch: Dictionary = {}
+var _pending_scorch_frame: int = -1
 ## continuation id (int) -> {id, task_id, component_ids, versions, clone, origin,
 ## started_usec, result}: cold blasts whose waves a worker is still solving.
 var _continuations: Dictionary = {}
@@ -97,12 +117,24 @@ var _hidden_unmerged: Array[Dictionary] = []
 ##        "support_radius": float (default 28.0)
 ##        "max_collapse_depth": int (default 256)
 ##        "default_hp": float (default 50.0)
+##        "material_hp": Dictionary material_id -> HP, read before the built-in table
+##        "hp_by_thickness": bool (default false): scale each block's material HP by
+##            how thick it is (structural_thickness() / "thickness_ref"). A block's own
+##            params.hp is still taken as written.
+##        "thickness_ref": float metres (default 0.25): the thickness that has exactly
+##            the material's HP
+##        "edge_damage": float 0..1 (default 0.3): the share of a blast's damage left
+##            at its rim; damage falls in a straight line from the centre to there
 ##        "anchor_checker": Callable(block: Block) -> bool
 ##        "use_structural_fea": bool (default true)
 ##        "defer_fracture_waves": bool (default false): the caller commits each wave
 ##        "max_fracture_waves": int
 ##        "async_fracture": bool (default false): solve a cold blast's waves on a
 ##            worker; needs defer_fracture_waves, and poll_fracture_results() each tick
+##        "defer_scorch": bool (default false): a blast removes blocks at once but
+##            leaves its char marks for a later frame (apply_deferred_scorch(), which
+##            poll_fracture_results() also calls). Painting them is most of what a blast
+##            costs the mesh, and nobody sees a char mark arrive one frame late.
 ##   2. setup(registry: BlockRegistry, world_root: Node3D, ground_y: float = 0.0,
 ##            anchor_checker: Callable = Callable())
 func setup(
@@ -147,6 +179,9 @@ func setup(
 		_index_block(block)
 
 	_snapshot_merged_bodies()
+	# Find the merged meshes now too: the first blast otherwise pays for a walk of the
+	# whole tree under the root (20 ms in a 37,000-node world).
+	_world_mesh_indices()
 
 	if _use_structural_fea:
 		_structural_solver = BlockStructuralSolver.new()
@@ -401,8 +436,7 @@ func begin_predictive_blast(
 			continue
 		var dist: float = _distance_to_aabb(predicted_pos, entry["aabb"] as AABB)
 		if dist <= radius:
-			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
-			var dmg: float = damage * falloff
+			var dmg: float = _damage_at(damage, dist, radius)
 			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
 			if new_hp <= 0.0:
 				pred_direct_ids.append(bid)
@@ -462,6 +496,15 @@ func cancel_all_predictions() -> void:
 	_abandoned_tasks.clear()
 
 
+## Where the main thread's time went in the last blast, in milliseconds: `damage_ms`
+## (finding and hurting blocks), `solve_ms` (the structural solve this thread had to do),
+## `mesh_ms`, `collision_ms`, `nodes_ms` (blocks that are not in a merged mesh),
+## `registry_ms`, `total_ms`; plus `removed` and `scorched` block counts. For a HUD or a
+## profiler; empty before the first blast.
+func get_last_blast_profile() -> Dictionary:
+	return _last_blast_profile
+
+
 func get_prediction_stats() -> Dictionary:
 	return {
 		"hits": _predictive_hits,
@@ -487,6 +530,7 @@ func get_pending_fracture_count() -> int:
 ## blast's waves cover both.
 func poll_fracture_results() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
+	apply_deferred_scorch()
 	_reap_abandoned_tasks()
 	if _continuations.is_empty():
 		return out
@@ -507,6 +551,30 @@ func poll_fracture_results() -> Array[Dictionary]:
 		if not delta_map.is_empty():
 			BlockMeshMerger.tint_blocks(_world_root, delta_map)
 	return out
+
+
+## Paint the char marks "defer_scorch" held back, and return how many blocks were
+## painted. Does nothing in the frame of the blast that queued them unless `force`:
+## the point is to keep them out of that frame. A block destroyed since is skipped.
+func apply_deferred_scorch(force: bool = false) -> int:
+	if _pending_scorch.is_empty():
+		return 0
+	if not force and Engine.get_process_frames() == _pending_scorch_frame:
+		return 0
+	var todo: Dictionary = _pending_scorch
+	_pending_scorch = {}
+	for bid in todo.keys():
+		if _destroyed.has(bid):
+			todo.erase(bid)
+	if todo.is_empty() or _world_root == null or not is_instance_valid(_world_root):
+		return 0
+	BlockMeshMerger.apply_batch_updates(_world_root, [], todo, {}, _world_mesh_indices())
+	return todo.size()
+
+
+## How many blocks are waiting for their char mark ("defer_scorch").
+func get_pending_scorch_count() -> int:
+	return _pending_scorch.size()
 
 
 ## poll_fracture_results(), but waits for every pending solve first. For callers that
@@ -700,6 +768,7 @@ static func _stress_to_heatmap_color(stress: float) -> Color:
 func reset_all() -> void:
 	cancel_all_predictions()
 	_last_stress_colors.clear()
+	_pending_scorch.clear()
 	# 1. Restore HP, clear destroyed set & stress overlay flag, reset FEA solver
 	for bid: String in _entries:
 		var entry: Dictionary = _entries[bid]
@@ -797,6 +866,25 @@ func get_block_entry(block_id: String) -> Dictionary:
 	return _format_block_result(_entries[block_id], false)
 
 
+## How thick a block of `size` is to a blast, in metres: its thinnest dimension, drawn a
+## third of the way (in ratio) toward the next one up. A square post counts for its own
+## width; a plank for a little more than a rail as thin as it; a wide slab for a good deal
+## less than a pillar as wide as the slab.
+static func structural_thickness(size: Vector3) -> float:
+	var a: float = absf(size.x)
+	var b: float = absf(size.y)
+	var c: float = absf(size.z)
+	var thin: float = maxf(minf(a, minf(b, c)), 0.01)
+	var mid: float = maxf(a + b + c - maxf(a, maxf(b, c)) - minf(a, minf(b, c)), thin)
+	return pow(thin, 2.0 / 3.0) * pow(mid, 1.0 / 3.0)
+
+
+## The damage a blast of `damage` does at `dist` from its centre: all of it at the
+## centre, "edge_damage" of it at the rim, a straight line between.
+func _damage_at(damage: float, dist: float, radius: float) -> float:
+	return damage * (1.0 - clampf(dist / radius, 0.0, 1.0) * (1.0 - _edge_damage))
+
+
 # =========================================================================
 # Core Blast & Collapse Internals
 # =========================================================================
@@ -828,6 +916,7 @@ func _execute_blast(
 	if _collision_snapshots.is_empty():
 		_snapshot_merged_bodies()
 
+	var t_start := Time.get_ticks_usec()
 	var outer_radius: float = radius * maxf(scorch_mult, 1.0)
 	var candidates: Array[String] = _query_sphere(origin, outer_radius)
 
@@ -846,8 +935,7 @@ func _execute_blast(
 
 		var dist: float = _distance_to_aabb(origin, entry["aabb"] as AABB)
 		if dist <= radius:
-			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
-			var dmg: float = damage * falloff
+			var dmg: float = _damage_at(damage, dist, radius)
 			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
 			_hp[bid] = new_hp
 			if new_hp <= 0.0:
@@ -866,6 +954,7 @@ func _execute_blast(
 			scorch_map[bid] = maxf(float(scorch_map.get(bid, 0.0)), rim_amt)
 
 	# 2. Structural collapse (Loose-FEA solver or legacy pure-connectivity BFS)
+	var t_damage := Time.get_ticks_usec()
 	var collapsed_blocks: Array[Block] = []
 	var collapsed_set: Dictionary = {}
 	var immediate_islands: Array[Dictionary] = []
@@ -924,6 +1013,10 @@ func _execute_blast(
 			collapsed_set[cb.block_id] = true
 
 	# 3. Apply world mutations (mesh hide/scorch, collision removal, unmerged nodes, registry)
+	var t_solve := Time.get_ticks_usec()
+	var t_mesh := t_solve
+	var t_collision := t_solve
+	var t_nodes := t_solve
 	var all_removed_blocks: Array[Block] = []
 	all_removed_blocks.append_array(direct_destroyed)
 	all_removed_blocks.append_array(collapsed_blocks)
@@ -942,14 +1035,37 @@ func _execute_blast(
 
 	if _world_root != null and is_instance_valid(_world_root):
 		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
-		if not all_removed_ids.is_empty() or not scorch_map.is_empty() or not delta_tints.is_empty():
-			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_map, delta_tints, _world_mesh_indices())
+		var scorch_now: Dictionary = scorch_map
+		if _defer_scorch and not scorch_map.is_empty():
+			for sid in scorch_map:
+				_pending_scorch[sid] = maxf(float(_pending_scorch.get(sid, 0.0)), float(scorch_map[sid]))
+			_pending_scorch_frame = Engine.get_process_frames()
+			scorch_now = {}
+		if not all_removed_ids.is_empty() or not scorch_now.is_empty() or not delta_tints.is_empty():
+			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_now, delta_tints, _world_mesh_indices())
+		t_mesh = Time.get_ticks_usec()
+		t_collision = t_mesh
+		t_nodes = t_mesh
 		if not all_removed_ids.is_empty():
 			_remove_merged_collision_shapes(removed_set)
+			t_collision = Time.get_ticks_usec()
 			_hide_unmerged_block_nodes(all_removed_blocks)
+			t_nodes = Time.get_ticks_usec()
 
 	if _registry != null and is_instance_valid(_registry):
 		_registry.unregister_many(all_removed_ids)
+	var t_end := Time.get_ticks_usec()
+	_last_blast_profile = {
+		"damage_ms": float(t_damage - t_start) / 1000.0,
+		"solve_ms": float(t_solve - t_damage) / 1000.0,
+		"mesh_ms": float(t_mesh - t_solve) / 1000.0,
+		"collision_ms": float(t_collision - t_mesh) / 1000.0,
+		"nodes_ms": float(t_nodes - t_collision) / 1000.0,
+		"registry_ms": float(t_end - t_nodes) / 1000.0,
+		"total_ms": float(t_end - t_start) / 1000.0,
+		"removed": all_removed_ids.size(),
+		"scorched": scorch_map.size(),
+	}
 
 	return {
 		"destroyed_blocks": direct_destroyed,
@@ -1081,12 +1197,20 @@ func _clear_state() -> void:
 	_next_continuation_id = 1
 	_predictive_hits = 0
 	_predictive_misses = 0
+	_last_blast_profile = {}
+	_defer_scorch = false
+	_pending_scorch = {}
+	_pending_scorch_frame = -1
 	_world_root = null
 	_registry = null
 	_ground_y = 0.0
 	_support_radius = DEFAULT_SUPPORT_RADIUS
 	_max_collapse_depth = DEFAULT_MAX_COLLAPSE_DEPTH
 	_default_hp = DEFAULT_HP
+	_edge_damage = DEFAULT_EDGE_DAMAGE
+	_hp_by_thickness = false
+	_thickness_ref = DEFAULT_THICKNESS_REF
+	_material_hp = {}
 	_anchor_checker = Callable()
 	_use_structural_fea = true
 	_defer_fracture_waves = false
@@ -1118,6 +1242,14 @@ func _apply_config(cfg: Dictionary) -> void:
 		_max_collapse_depth = maxi(int(cfg["max_collapse_blocks"]), 0)
 	if cfg.has("default_hp"):
 		_default_hp = maxf(float(cfg["default_hp"]), 1.0)
+	if cfg.has("material_hp") and cfg["material_hp"] is Dictionary:
+		_material_hp = (cfg["material_hp"] as Dictionary).duplicate()
+	if cfg.has("hp_by_thickness"):
+		_hp_by_thickness = bool(cfg["hp_by_thickness"])
+	if cfg.has("thickness_ref"):
+		_thickness_ref = maxf(float(cfg["thickness_ref"]), 0.01)
+	if cfg.has("edge_damage"):
+		_edge_damage = clampf(float(cfg["edge_damage"]), 0.0, 1.0)
 	if cfg.has("anchor_checker") and cfg["anchor_checker"] is Callable:
 		_anchor_checker = cfg["anchor_checker"] as Callable
 	if cfg.has("use_structural_fea"):
@@ -1128,6 +1260,8 @@ func _apply_config(cfg: Dictionary) -> void:
 		_max_fracture_waves = maxi(int(cfg["max_fracture_waves"]), 1)
 	if cfg.has("async_fracture"):
 		_async_fracture = bool(cfg["async_fracture"])
+	if cfg.has("defer_scorch"):
+		_defer_scorch = bool(cfg["defer_scorch"])
 
 
 func _index_block(block: Block) -> void:
@@ -1156,7 +1290,8 @@ func _index_block(block: Block) -> void:
 	if not is_grounded and _anchor_checker.is_valid():
 		is_grounded = bool(_anchor_checker.call(block))
 
-	var max_hp: float = _resolve_block_hp(block)
+	var thickness: float = structural_thickness(bounds["size"] as Vector3)
+	var max_hp: float = _resolve_block_hp(block, thickness)
 	var base_color: Color = BlockMaterials.get_color(block.material_id)
 	var final_color := Color(
 		base_color.r * block.color_tint.r,
@@ -1182,6 +1317,7 @@ func _index_block(block: Block) -> void:
 		"explosive": is_explosive,
 		"grounded": is_grounded,
 		"max_hp": max_hp,
+		"thickness": thickness,
 		"explosion_radius": exp_radius,
 		"explosion_damage": exp_damage,
 	}
@@ -1194,12 +1330,23 @@ func _index_block(block: Block) -> void:
 	_grid_insert(block.block_id, aabb)
 
 
-func _resolve_block_hp(block: Block) -> float:
+## A block's HP: its own params.hp as written, or its material's HP, scaled by how thick
+## it is when "hp_by_thickness" is on. An explosive stays as touchy as it was.
+func _resolve_block_hp(block: Block, thickness: float) -> float:
 	if block.params.has("hp"):
 		return maxf(float(block.params["hp"]), 1.0)
-	if block.has_tag("glass") or block.material_id == "glass":
-		return 15.0
 	if block.has_tag("explosive"):
+		return 15.0
+	var base: float = _material_base_hp(block)
+	if not _hp_by_thickness:
+		return base
+	return maxf(base * clampf(thickness / _thickness_ref, THICKNESS_HP_MIN_SCALE, THICKNESS_HP_MAX_SCALE), 1.0)
+
+
+func _material_base_hp(block: Block) -> float:
+	if _material_hp.has(block.material_id):
+		return maxf(float(_material_hp[block.material_id]), 1.0)
+	if block.has_tag("glass") or block.material_id == "glass":
 		return 15.0
 	if block.material_id in ["wood", "wood_light", "wood_dark", "wood_plank"]:
 		return 35.0
@@ -1208,18 +1355,22 @@ func _resolve_block_hp(block: Block) -> float:
 	return _default_hp
 
 
-func _compute_world_bounds(block: Block) -> Dictionary:
-	var dims: Vector3
+## The box a block fills in its own frame, in metres (a round shape's is the box round
+## it). What the engine measures a block by: its bounds, its thickness, its HP.
+static func block_dims(block: Block) -> Vector3:
 	var s: Vector3 = block.collision_size
 	match block.collision_shape:
 		BlockCategories.SHAPE_CYLINDER, BlockCategories.SHAPE_CAPSULE, BlockCategories.SHAPE_SPHERE, BlockCategories.SHAPE_CONE, BlockCategories.SHAPE_DOME, BlockCategories.SHAPE_ROCK:
 			var h: float = s.y if s.y > 0.001 else s.x * 2.0
-			dims = Vector3(s.x * 2.0, h, s.x * 2.0) * block.scale_factor
+			return Vector3(s.x * 2.0, h, s.x * 2.0) * block.scale_factor
 		BlockCategories.SHAPE_TORUS, BlockCategories.SHAPE_ARCH:
 			var ring_h: float = maxf((s.y - s.x) * 2.0, 0.5)
-			dims = Vector3(s.y * 2.0, ring_h, s.y * 2.0) * block.scale_factor
-		_:
-			dims = s * block.scale_factor
+			return Vector3(s.y * 2.0, ring_h, s.y * 2.0) * block.scale_factor
+	return s * block.scale_factor
+
+
+func _compute_world_bounds(block: Block) -> Dictionary:
+	var dims: Vector3 = block_dims(block)
 
 	var center: Vector3
 	var rot_basis: Basis
@@ -1313,6 +1464,8 @@ func _format_block_result(entry: Dictionary, is_collapsed: bool) -> Dictionary:
 		"tags": entry["tags"],
 		"is_collapsed": is_collapsed,
 		"block": entry["block"],
+		"thickness": entry["thickness"],
+		"max_hp": entry["max_hp"],
 		"explosion_radius": entry["explosion_radius"],
 		"explosion_damage": entry["explosion_damage"],
 	}

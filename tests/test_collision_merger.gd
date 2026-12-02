@@ -34,6 +34,7 @@ func _ready() -> void:
 	await _test_block_id_at()
 	await _test_remove_block()
 	await _test_scaled_root_transform()
+	await _test_chunked_merge()
 
 	print("")
 	print("=".repeat(60))
@@ -321,3 +322,59 @@ func _test_scaled_root_transform() -> void:
 	var pa: Vector3 = after.get("position", Vector3.INF)
 	_assert(pb.distance_to(pa) < 0.02, "rotated/scaled: hit point unchanged (Δ=%.4f)" % pb.distance_to(pa))
 	root.queue_free()
+
+
+func _test_chunked_merge() -> void:
+	_section("chunk_cell: one body per cube of the world, every shape still there and still named")
+	var blocks: Array = []
+	for i in 12:
+		blocks.append(_box("c%d" % i, Vector3(1, 2, 0.3), Vector3(-3.0 + i * 1.5, 1, 40.0)))
+	var root := _build(blocks)
+	await get_tree().physics_frame
+	# x runs -3 .. 13.5 in 8 m cubes: [-8,0) holds 2, [0,8) holds 6, [8,16) holds 4.
+	var res = BlockCollisionMerger.merge(root, blocks, {}, false, 8.0)
+	await get_tree().physics_frame
+	_assert(res.bodies_in == 12 and res.shapes == 12, "all 12 bodies and shapes went in (got %d, %d)" % [res.bodies_in, res.shapes])
+	_assert(res.bodies_out == 3, "three cubes, three merged bodies (got %d)" % res.bodies_out)
+	var mb := _merged_bodies(root)
+	var counts: Array = []
+	var names_ok := true
+	for body: StaticBody3D in mb:
+		counts.append(_shape_count_server(body))
+		var nm := String(body.name)
+		if nm.contains("@") or nm.contains("-") or nm != nm.validate_node_name():
+			names_ok = false
+	counts.sort()
+	_assert(counts == [2, 4, 6], "each body holds its own cube's shapes (got %s)" % str(counts))
+	_assert(names_ok, "a cube's body has a name the scene tree keeps as written, negative cubes included")
+	var all_named := true
+	for i in 12:
+		var x: float = -3.0 + i * 1.5
+		var hit := _ray(Vector3(x, 1.0, 30.0), Vector3(x, 1.0, 50.0))
+		if hit.is_empty() or BlockCollisionMerger.block_id_at(hit.get("collider"), int(hit.get("shape", -1))) != blocks[i].block_id:
+			all_named = false
+	_assert(all_named, "a ray at every block hits it and reads its id back, whichever body holds it")
+
+	# Removing a block touches its own cube's body and no other.
+	var before: Dictionary = {}
+	for body: StaticBody3D in mb:
+		before[body] = _shape_count_server(body)
+	var removed := 0
+	for body: StaticBody3D in mb:
+		removed += BlockCollisionMerger.remove_block(body, blocks[0].block_id)
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var changed := 0
+	for body: StaticBody3D in mb:
+		if _shape_count_server(body) != int(before[body]):
+			changed += 1
+	_assert(removed == 1 and changed == 1, "one block out is one shape off one body (removed %d, bodies changed %d)" % [removed, changed])
+
+	# 0 keeps the old behaviour: one body for the group.
+	var root2 := _build([_box("d0", Vector3(1, 2, 0.3), Vector3(-30.0, 1, 80.0)), _box("d1", Vector3(1, 2, 0.3), Vector3(30.0, 1, 80.0))])
+	await get_tree().physics_frame
+	var res2 = BlockCollisionMerger.merge(root2)
+	_assert(res2.bodies_out == 1, "without chunk_cell two far-apart blocks still share one body (got %d)" % res2.bodies_out)
+	root.queue_free()
+	root2.queue_free()
+

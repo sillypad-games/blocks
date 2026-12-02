@@ -33,7 +33,7 @@ func _ready() -> void:
 				BlockCategories.EFFECT, BlockCategories.TRIGGER_CAT,
 				BlockCategories.FURNISHING, BlockCategories.TREE_CAT]:
 		if not _by_category.has(cat):
-			_by_category[cat] = [] as Array[Block]
+			_by_category[cat] = {}
 	print("[BlockRegistry] Ready")
 
 
@@ -63,8 +63,8 @@ func register(block: Block) -> bool:
 
 	# Category index (lazy-init bucket so even pre-_ready or custom categories never drop)
 	if not _by_category.has(block.category):
-		_by_category[block.category] = [] as Array[Block]
-	_by_category[block.category].append(block)
+		_by_category[block.category] = {}
+	(_by_category[block.category] as Dictionary)[block] = true
 
 	# Spatial index
 	_grid_insert(block)
@@ -95,7 +95,7 @@ func unregister(block_id: String) -> void:
 
 	# Remove from category index
 	if _by_category.has(block.category):
-		_by_category[block.category].erase(block)
+		(_by_category[block.category] as Dictionary).erase(block)
 
 	# Remove from spatial index
 	_grid_remove(block)
@@ -113,10 +113,13 @@ const BULK_UNREGISTER_MIN := 16
 ## many were registered.
 ##
 ## The end state is the one calling unregister() on each id in order leaves, bucket
-## order included. What differs is the cost: unregister() searches the block's category
-## bucket and grid cell from the front every time (271 blocks out of 1800 took 5.4 ms),
-## where this compacts each touched bucket once. `block_removed` fires for every block,
-## in order, AFTER all of them are out, so a listener never sees a half-removed batch.
+## order included. What differs is the cost: unregister() searches the block's grid
+## cell from the front every time, where this compacts each touched cell once. A
+## category bucket is a Dictionary used as an ordered set (Block -> true), so leaving
+## one costs the same however many blocks the world holds: as an Array it was a pass
+## over the whole bucket, 3.4 ms per rocket in a 14,000-block world.
+## `block_removed` fires for every block, in order, AFTER all of them are out, so a
+## listener never sees a half-removed batch.
 func unregister_many(block_ids: Array) -> int:
 	if block_ids.size() < BULK_UNREGISTER_MIN:
 		var n := 0
@@ -130,7 +133,6 @@ func unregister_many(block_ids: Array) -> int:
 	var now := int(Time.get_unix_time_from_system())
 	var gone: Dictionary = {}  # Block -> true
 	var removed: Array[Block] = []
-	var cats: Dictionary = {}
 	var cells: Dictionary = {}
 	for id_v in block_ids:
 		var block_id := str(id_v)
@@ -141,15 +143,13 @@ func unregister_many(block_ids: Array) -> int:
 		block.destroyed_at = now
 		if block.has_parent() and _blocks.has(block.parent_id):
 			(_blocks[block.parent_id] as Block).remove_child_link(block_id)
-		cats[block.category] = true
+		if _by_category.has(block.category):
+			(_by_category[block.category] as Dictionary).erase(block)
 		cells[_grid_key(block.position)] = true
 		gone[block] = true
 		removed.append(block)
 		_blocks.erase(block_id)
 
-	for cat in cats:
-		if _by_category.has(cat):
-			_compact_without(_by_category[cat] as Array, gone)
 	for key in cells:
 		if _grid.has(key):
 			var cell: Array = _grid[key]
@@ -196,8 +196,10 @@ func get_block(block_id: String) -> Block:
 
 
 ## Get all blocks in a category.
+## Every block of a category, in the order they were registered. A fresh Array each
+## call (the bucket itself is a Dictionary): hold on to it rather than asking per block.
 func get_blocks_by_category(category: int) -> Array:
-	return _by_category.get(category, [])
+	return (_by_category.get(category, {}) as Dictionary).keys()
 
 
 ## Get blocks matching a tag.
@@ -420,7 +422,7 @@ func clear() -> void:
 		block.destroyed_at = now
 	_blocks.clear()
 	for cat in _by_category:
-		(_by_category[cat] as Array).clear()
+		(_by_category[cat] as Dictionary).clear()
 	_grid.clear()
 	_last_errors.clear()
 

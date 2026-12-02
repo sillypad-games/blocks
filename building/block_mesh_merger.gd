@@ -993,7 +993,8 @@ static func _register_tracked_mesh(
 	span_ids: Array[String],
 	span_counts: PackedInt32Array,
 	span_idx_counts: PackedInt32Array,
-	span_centers: Array[Vector3]
+	span_centers: Array[Vector3],
+	attached: bool = false
 ) -> void:
 	var am := merged_inst.mesh as ArrayMesh
 	if am == null or am.get_surface_count() == 0:
@@ -1070,7 +1071,7 @@ static func _register_tracked_mesh(
 		if not bid.is_empty():
 			if not index.has(bid):
 				index[bid] = []
-			(index[bid] as Array).append({
+			var rec := {
 				"mesh": merged_inst,
 				"surface": 0,
 				"v_start": v_cursor,
@@ -1078,7 +1079,10 @@ static func _register_tracked_mesh(
 				"i_start": i_cursor if use_exact_idx_spans else -1,
 				"i_count": i_cnt,
 				"center": ctr,
-			})
+			}
+			if attached:
+				rec["attached"] = true
+			(index[bid] as Array).append(rec)
 			if not spans_map.has(bid):
 				spans_map[bid] = []
 			(spans_map[bid] as Array).append({"v_start": v_cursor, "v_count": v_cnt})
@@ -1232,6 +1236,14 @@ static func _apply_batch(
 ) -> PackedInt32Array:
 	var works: Dictionary = {}  # surface key -> [mesh, surface, buf, hide recs, scorch items, tint items]
 	var hidden_set: Dictionary = {}
+	var t_file := Time.get_ticks_usec()
+	var us_hide := 0
+	var us_paint := 0
+	var us_upload := 0
+	var us_rebuild := 0
+	var n_hide_spans := 0
+	var n_paint_spans := 0
+	var n_paint_verts := 0
 
 	# --- Pass 1: file every span under its surface buffer --------------------
 	for bid_var in hide_ids:
@@ -1275,6 +1287,8 @@ static func _apply_batch(
 			if recs == null:
 				continue
 			for rec: Dictionary in (recs as Array):
+				if rec.has("attached") and int(rec["v_count"]) > attached_paint_max_verts:
+					continue
 				var w = _batch_work_for(rec, works)
 				if w == null:
 					continue
@@ -1294,6 +1308,8 @@ static func _apply_batch(
 			if recs == null:
 				continue
 			for rec: Dictionary in (recs as Array):
+				if rec.has("attached") and int(rec["v_count"]) > attached_paint_max_verts:
+					continue
 				var w = _batch_work_for(rec, works)
 				if w == null:
 					continue
@@ -1308,17 +1324,35 @@ static func _apply_batch(
 	var tinted_set: Dictionary = {}
 	var dirty_count := 0
 
+	var in_place_ok: bool = _use_region_edits()
+	var us_file: int = Time.get_ticks_usec() - t_file
 	for wkey in works:
 		var w: Array = works[wkey]
+		var t0 := Time.get_ticks_usec()
 		var buf: Dictionary = w[2]
 		var hidden_map: Dictionary = buf["hidden_blocks"]
 		var dirty := false
+		# In place: only the bytes that changed go to the GPU. Otherwise (the headless
+		# renderer, a format _region_layout_of does not know) the surface is rebuilt.
+		var am: ArrayMesh = (w[0] as MeshInstance3D).mesh as ArrayMesh
+		var lay: Dictionary = _region_layout_of(am, buf) if (in_place_ok and int(w[1]) == 0) else {}
+		var in_place: bool = not lay.is_empty()
+		var rebuild := false
 
-		# 1. Hide: collapse the block's vertices and zero its index range.
+		# 1. Hide: collapse the block's vertices, which leaves every one of its triangles
+		# empty. In place that is an upload of zeros per run of spans (_hide_in_place);
+		# otherwise the tracked arrays are edited here, index range included, and the
+		# surface rebuilt.
 		var hide_recs: Array = w[3]
-		if not hide_recs.is_empty():
+		if not hide_recs.is_empty() and in_place and _hide_in_place(am, buf, hide_recs):
+			dirty = true
+		elif not hide_recs.is_empty():
 			var verts: PackedVector3Array = buf["vertices"]
 			var idxs: PackedInt32Array = buf["indices"]
+			# Let go of the Dictionary's hold on the arrays: with one owner the writes
+			# below edit them where they are, instead of copying the whole chunk first.
+			buf["vertices"] = PackedVector3Array()
+			buf["indices"] = PackedInt32Array()
 			var n_v: int = verts.size()
 			var n_i: int = idxs.size()
 			for rec: Dictionary in hide_recs:
@@ -1334,8 +1368,12 @@ static func _apply_batch(
 						idxs[ii] = 0
 			buf["vertices"] = verts
 			buf["indices"] = idxs
+			rebuild = true
 			dirty = true
 
+		n_hide_spans += hide_recs.size()
+		var t1 := Time.get_ticks_usec()
+		us_hide += t1 - t0
 		var sc: Array = w[4]
 		var tn: Array = w[5]
 		if not sc.is_empty() or not tn.is_empty():
@@ -1343,6 +1381,9 @@ static func _apply_batch(
 			var orig_colors: PackedColorArray = buf["orig_colors"]
 			var custom0: PackedFloat32Array = buf["custom0"]
 			var orig_custom0: PackedFloat32Array = buf["orig_custom0"]
+			buf["colors"] = PackedColorArray()
+			buf["custom0"] = PackedFloat32Array()
+			var painted_spans: Array = []  # v_start, v_end, rec: three slots a span
 			var n_c: int = colors.size()
 			var n_0: int = custom0.size()
 			var n_o0: int = mini(n_0, orig_custom0.size())
@@ -1407,6 +1448,9 @@ static func _apply_batch(
 									last_o0 = o0
 									out_0 = pack_tint(unpack_tint(o0).lerp(char_tint, amt))
 								custom0[vi] = out_0
+					painted_spans.append(v_start)
+					painted_spans.append(v_end)
+					painted_spans.append(rec)
 					painted = true
 
 			# 3. Tint overlay: the overlay colour, keeping each vertex's own alpha.
@@ -1443,18 +1487,48 @@ static func _apply_batch(
 						var packed: float = pack_tint(tint_col)
 						for vi in range(v_start, mini(v_end, n_0)):
 							custom0[vi] = packed
+						painted_spans.append(v_start)
+						painted_spans.append(v_end)
+						painted_spans.append(rec)
 					painted = true
 
+			buf["colors"] = colors
+			buf["custom0"] = custom0
+			var t2 := Time.get_ticks_usec()
+			us_paint += t2 - t1
+			for k in range(0, painted_spans.size(), 3):
+				n_paint_spans += 1
+				n_paint_verts += int(painted_spans[k + 1]) - int(painted_spans[k])
 			if painted:
-				buf["colors"] = colors
-				buf["custom0"] = custom0
 				dirty = true
+				if in_place and not rebuild:
+					var arrays: Array = buf["arrays"]
+					for k in range(0, painted_spans.size(), 3):
+						_upload_span_attributes(am, lay, arrays, painted_spans[k + 2] as Dictionary,
+							colors, custom0, int(painted_spans[k]), int(painted_spans[k + 1]))
+					us_upload += Time.get_ticks_usec() - t2
+				else:
+					rebuild = true
 
-		# Single GPU surface commit per actually-modified chunk.
+		# One rebuild per chunk that could not be edited in place.
 		if dirty:
-			_commit_surface_buffer(w[0] as MeshInstance3D, int(w[1]), buf)
+			if rebuild:
+				var t3 := Time.get_ticks_usec()
+				_commit_surface_buffer(w[0] as MeshInstance3D, int(w[1]), buf)
+				us_rebuild += Time.get_ticks_usec() - t3
 			dirty_count += 1
 
+	last_batch_profile = {
+		"file_ms": float(us_file) / 1000.0,
+		"hide_ms": float(us_hide) / 1000.0,
+		"paint_ms": float(us_paint) / 1000.0,
+		"upload_ms": float(us_upload) / 1000.0,
+		"rebuild_ms": float(us_rebuild) / 1000.0,
+		"surfaces": works.size(),
+		"hide_spans": n_hide_spans,
+		"paint_spans": n_paint_spans,
+		"paint_verts": n_paint_verts,
+	}
 	return PackedInt32Array([dirty_count, hidden_set.size(), scorched_set.size(), tinted_set.size()])
 
 
@@ -1504,6 +1578,568 @@ static func _batch_work_for(rec: Dictionary, works: Dictionary) -> Variant:
 	var entry: Array = [mi, s_idx, bufs[s_idx], [], [], []]
 	works[wkey] = entry
 	return entry
+
+
+# -------------------------------------------------------------------------
+# Editing a tracked surface in place
+# -------------------------------------------------------------------------
+#
+# Rebuilding a surface costs its whole chunk: every vertex encoded again, new GPU
+# buffers, every instance of the mesh told it changed. A blast changes a few dozen
+# blocks of it. The engine can overwrite a byte range of a surface's buffers instead
+# (ArrayMesh.surface_update_vertex_region / surface_update_attribute_region), and a
+# surface's layout is fixed by its format:
+#   vertex buffer    : every position first, 12 bytes each, then normals and tangents
+#   attribute buffer : per vertex, [colour RGBA8][uv][uv2][custom0], whichever it has
+# A hide is one upload of zeros per run of hidden spans that touch. A paint is one
+# upload per block span.
+
+## -1: decide from the renderer (off under the headless one, which ignores a region
+## update, so there a surface is rebuilt and can be read back). 0 / 1: force it.
+static var region_edits: int = -1
+
+## Where the last _apply_batch spent its time (ms) and how much it touched: `file_ms`
+## (finding each block's spans), `hide_ms`, `paint_ms` (new colours into the tracked
+## arrays), `upload_ms` (painted spans to the GPU), `rebuild_ms` (surfaces that could not
+## be edited in place), with `surfaces`, `hide_spans`, `paint_spans`, `paint_verts`.
+## For a profiler; a new Dictionary each call.
+static var last_batch_profile: Dictionary = {}
+
+## Tests: with `region_log_on`, every upload is also appended to `region_log` as
+## [ArrayMesh, 0 = vertex buffer / 1 = attribute buffer, byte offset, bytes].
+static var region_log_on: bool = false
+static var region_log: Array = []
+
+
+static func _use_region_edits() -> bool:
+	if region_edits < 0:
+		region_edits = 0 if DisplayServer.get_name() == "headless" else 1
+	return region_edits == 1
+
+
+## Where a tracked surface keeps what a hide and a paint write, or {} when it has to be
+## rebuilt instead (a compressed or 2D surface, one without colour or the packed tint,
+## one with more custom channels than this file writes). Kept on the buffer until the
+## surface is rebuilt.
+static func _region_layout_of(am: ArrayMesh, buf: Dictionary) -> Dictionary:
+	var kept = buf.get("layout")
+	if kept is Dictionary:
+		return kept
+	var lay := {}
+	buf["layout"] = lay
+	if am == null or am.get_surface_count() != 1:
+		return lay
+	var n: int = (buf["vertices"] as PackedVector3Array).size()
+	if n == 0 or am.surface_get_array_len(0) != n:
+		return lay
+	var fmt: int = am.surface_get_format(0)
+	if (fmt & (Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES | Mesh.ARRAY_FLAG_USE_2D_VERTICES)) != 0:
+		return lay
+	if (fmt & Mesh.ARRAY_FORMAT_COLOR) == 0 or (fmt & Mesh.ARRAY_FORMAT_CUSTOM0) == 0:
+		return lay
+	if (fmt & (Mesh.ARRAY_FORMAT_CUSTOM1 | Mesh.ARRAY_FORMAT_CUSTOM2 | Mesh.ARRAY_FORMAT_CUSTOM3)) != 0:
+		return lay
+	if ((fmt >> Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) & Mesh.ARRAY_FORMAT_CUSTOM_MASK) != TINT_FORMAT:
+		return lay
+	var has_uv: bool = (fmt & Mesh.ARRAY_FORMAT_TEX_UV) != 0
+	var has_uv2: bool = (fmt & Mesh.ARRAY_FORMAT_TEX_UV2) != 0
+	var a_stride: int = RenderingServer.mesh_surface_get_format_attribute_stride(fmt, n)
+	if RenderingServer.mesh_surface_get_format_vertex_stride(fmt, n) != 12 \
+			or a_stride != 8 + (8 if has_uv else 0) + (8 if has_uv2 else 0):
+		return lay
+	lay["a_stride"] = a_stride
+	lay["c_off"] = RenderingServer.mesh_surface_get_format_offset(fmt, n, Mesh.ARRAY_COLOR)
+	lay["z_off"] = RenderingServer.mesh_surface_get_format_offset(fmt, n, Mesh.ARRAY_CUSTOM0)
+	lay["uv_off"] = RenderingServer.mesh_surface_get_format_offset(fmt, n, Mesh.ARRAY_TEX_UV) if has_uv else -1
+	lay["uv2_off"] = RenderingServer.mesh_surface_get_format_offset(fmt, n, Mesh.ARRAY_TEX_UV2) if has_uv2 else -1
+	return lay
+
+
+## Hide the spans of `recs` without touching the tracked vertex array: a script write
+## per vertex is what a hide used to cost, and a skinned block is hundreds of them.
+## A hidden vertex is a zero position, so nothing has to be read back: each run of spans
+## that touch is one upload of zeros, sized by the run. (This used to keep the chunk's
+## positions a second time as bytes and splice every hide into that copy, so one upload
+## covered a chunk. The splice copied the whole chunk three times over per blast, and on
+## a world of skinned blocks that was most of what a blast cost.)
+## The spans go on "pending_hide": the tracked vertex array is brought up to date only
+## if the surface is ever rebuilt (_flush_pending_hides). Always true: the layout check
+## that let the caller in (_region_layout_of) already knows positions are 12 bytes here.
+static func _hide_in_place(am: ArrayMesh, buf: Dictionary, recs: Array) -> bool:
+	var n_v: int = (buf["vertices"] as PackedVector3Array).size()
+	var spans: Array[Vector2i] = []
+	for rec: Dictionary in recs:
+		var a: int = int(rec["v_start"])
+		var b: int = mini(a + int(rec["v_count"]), n_v)
+		if a < b:
+			spans.append(Vector2i(a, b))
+	if spans.is_empty():
+		return true
+	spans.sort()
+	var lo: int = spans[0].x
+	var hi: int = spans[0].y
+	for k in range(1, spans.size()):
+		var sp: Vector2i = spans[k]
+		if sp.x <= hi:
+			hi = maxi(hi, sp.y)
+			continue
+		_upload_zero_positions(am, lo, hi)
+		lo = sp.x
+		hi = sp.y
+	_upload_zero_positions(am, lo, hi)
+	var pending = buf.get("pending_hide")
+	if pending is Array:
+		(pending as Array).append_array(recs)
+	else:
+		buf["pending_hide"] = recs.duplicate()
+	return true
+
+
+static func _upload_zero_positions(am: ArrayMesh, v_from: int, v_to: int) -> void:
+	var zeros := PackedByteArray()
+	zeros.resize((v_to - v_from) * 12)  # a resize fills with zeros
+	am.surface_update_vertex_region(0, v_from * 12, zeros)
+	if region_log_on:
+		region_log.append([am, 0, v_from * 12, zeros])
+
+
+## Write the hides _hide_in_place() only sent to the GPU into the tracked vertex array.
+## Called before a rebuild, which builds the surface from that array.
+static func _flush_pending_hides(buf: Dictionary) -> void:
+	var pending = buf.get("pending_hide")
+	if not (pending is Array) or (pending as Array).is_empty():
+		return
+	var verts: PackedVector3Array = buf["vertices"]
+	buf["vertices"] = PackedVector3Array()
+	var n_v: int = verts.size()
+	for rec: Dictionary in (pending as Array):
+		var v_start: int = int(rec["v_start"])
+		var v_end: int = mini(v_start + int(rec["v_count"]), n_v)
+		for vi in range(v_start, v_end):
+			verts[vi] = Vector3.ZERO
+	buf["vertices"] = verts
+	buf.erase("pending_hide")
+
+
+## Send the colour and packed tint of one block span to the surface. The span's bytes
+## are kept on its record: the texture coordinates in them never change, so a second
+## paint of the same block writes two values a vertex.
+static func _upload_span_attributes(
+	am: ArrayMesh, lay: Dictionary, arrays: Array, rec: Dictionary,
+	colors: PackedColorArray, custom0: PackedFloat32Array, v_start: int, v_end: int
+) -> void:
+	var n: int = v_end - v_start
+	if n <= 0:
+		return
+	var stride: int = lay["a_stride"]
+	var c_off: int = lay["c_off"]
+	var z_off: int = lay["z_off"]
+	var bytes := PackedByteArray()
+	var kept = rec.get("attr")
+	if kept is PackedByteArray and (kept as PackedByteArray).size() == n * stride:
+		bytes = kept
+		kept = null
+		rec.erase("attr")  # one owner, so the writes below do not copy it
+	else:
+		bytes.resize(n * stride)
+		var uv_off: int = lay["uv_off"]
+		if uv_off >= 0 and arrays[Mesh.ARRAY_TEX_UV] != null:
+			var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+			for k in range(n):
+				var t: Vector2 = uvs[v_start + k]
+				bytes.encode_float(k * stride + uv_off, t.x)
+				bytes.encode_float(k * stride + uv_off + 4, t.y)
+		var uv2_off: int = lay["uv2_off"]
+		if uv2_off >= 0 and arrays[Mesh.ARRAY_TEX_UV2] != null:
+			var uv2s: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2]
+			for k in range(n):
+				var t2: Vector2 = uv2s[v_start + k]
+				bytes.encode_float(k * stride + uv2_off, t2.x)
+				bytes.encode_float(k * stride + uv2_off + 4, t2.y)
+	var last_c: Color = colors[v_start]
+	var c8: int = _rgba8(last_c)
+	for k in range(n):
+		var c: Color = colors[v_start + k]
+		if c != last_c:
+			last_c = c
+			c8 = _rgba8(c)
+		var o: int = k * stride
+		bytes.encode_u32(o + c_off, c8)
+		bytes.encode_float(o + z_off, custom0[v_start + k])
+	am.surface_update_attribute_region(0, v_start * stride, bytes)
+	if region_log_on:
+		region_log.append([am, 1, v_start * stride, bytes.duplicate()])
+	rec["attr"] = bytes
+
+
+## A colour as the engine stores it in a vertex: four bytes, each channel cut (not
+## rounded) to 0..255, red in the lowest byte.
+static func _rgba8(c: Color) -> int:
+	return int(clampf(c.r * 255.0, 0.0, 255.0)) \
+		| (int(clampf(c.g * 255.0, 0.0, 255.0)) << 8) \
+		| (int(clampf(c.b * 255.0, 0.0, 255.0)) << 16) \
+		| (int(clampf(c.a * 255.0, 0.0, 255.0)) << 24)
+
+
+# -------------------------------------------------------------------------
+# Attached meshes: what a game hangs on a block besides its own "Mesh" node
+# -------------------------------------------------------------------------
+
+## A tracked span of an attached mesh with more vertices than this is hidden with its
+## block but never scorched or tinted. Painting is a script loop over every vertex of
+## the span, and a carved skin can be thousands of them where a box is 24.
+const ATTACHED_PAINT_MAX_VERTS := 256
+
+## The limit in force. A game with heavy skins and a tight frame lowers it; 0 leaves
+## every attached span unpainted.
+static var attached_paint_max_verts: int = ATTACHED_PAINT_MAX_VERTS
+
+
+## Merge meshes that hang on blocks without being a block's own "Mesh" node: a skin, a
+## trim, a sign face. merge() never looks at them, so in a tracked world they stay one
+## draw each and stay standing when their block is blown away.
+##
+## `items` is an Array of [MeshInstance3D, block_id] pairs; every node must be in the
+## tree under `root`. Their surfaces are grouped by material, shadow mode, render
+## layers, visibility range and which vertex arrays they carry, and cut into cubes of
+## `chunk_size` metres by where each node's PARENT stands (the block), so the pieces of
+## one block share a cell. A node whose `visibility_parent` is another node in `items`
+## keeps that link, chunk to chunk. Each group becomes one MeshInstance3D under `root`
+## and the nodes are freed (one that has children of its own is emptied and kept, so
+## they keep their place). A node listed twice counts once, for the last block id given.
+##
+## With `track_blocks`, every merged mesh is registered the way merge(..., true)
+## registers its own: hide_blocks / scorch_blocks / tint_blocks / restore_all and
+## BlockDestructionSystem then treat a block's attached meshes as part of the block
+## (see ATTACHED_PAINT_MAX_VERTS for the one difference).
+##
+## Left as it is, and not counted: a node with no mesh, a skeleton or blend shapes, a
+## surface that is not triangles or carries bones or a custom channel other than the
+## packed tint (TINT_FORMAT), and a node whose visibility parent could not be kept.
+## A per-instance shader parameter is not carried over: leave such a node out.
+## Returns the number of nodes merged away.
+static func merge_attached(root: Node3D, items: Array, track_blocks: bool = false,
+		chunk_size: float = CHUNK_SIZE) -> int:
+	if root == null or items.is_empty() or not root.is_inside_tree():
+		return 0
+	var cell: float = maxf(chunk_size, 0.5)
+	var inv_root: Transform3D = root.global_transform.affine_inverse()
+
+	# --- 1. What each node would contribute, and under which key ----------------
+	var cands: Dictionary = {}  # node instance id -> {node, block_id, keys, parts, xform}
+	for item in items:
+		if not (item is Array) or (item as Array).size() < 2:
+			continue
+		var node_v: Variant = (item as Array)[0]
+		if typeof(node_v) != TYPE_OBJECT or not is_instance_valid(node_v):
+			continue
+		var mi := node_v as MeshInstance3D
+		if mi == null or mi.mesh == null or not mi.is_inside_tree() or cands.has(mi.get_instance_id()):
+			continue
+		if mi.skin != null or mi.get_blend_shape_count() > 0 or mi.mesh.get_surface_count() == 0:
+			continue
+		var anchor: Node3D = mi.get_parent() as Node3D
+		if anchor == null:
+			anchor = mi
+		var at: Vector3 = (inv_root * anchor.global_position) / cell
+		var xform: Transform3D = inv_root * mi.global_transform
+		var node_key := "%d|%d|%.2f|%.2f|%.2f|%.2f|%d|%d|%d_%d_%d" % [
+			mi.cast_shadow, mi.layers,
+			mi.visibility_range_begin, mi.visibility_range_end,
+			mi.visibility_range_begin_margin, mi.visibility_range_end_margin,
+			mi.visibility_range_fade_mode, mi.gi_mode,
+			int(floorf(at.x)), int(floorf(at.y)), int(floorf(at.z))]
+		var keys: Array[String] = []
+		var parts: Array = []
+		var ok := true
+		for si in range(mi.mesh.get_surface_count()):
+			if mi.mesh is ArrayMesh and (mi.mesh as ArrayMesh).surface_get_primitive_type(si) != Mesh.PRIMITIVE_TRIANGLES:
+				ok = false
+				break
+			var arrays: Array = mi.mesh.surface_get_arrays(si)
+			var sig: int = _attached_signature(arrays)
+			if sig < 0:
+				ok = false
+				break
+			var mat: Material = mi.get_active_material(si)
+			keys.append("%d|%d|%s" % [mat.get_instance_id() if mat != null else 0, sig, node_key])
+			parts.append({"arrays": arrays, "material": mat, "sig": sig})
+		if not ok:
+			continue
+		cands[mi.get_instance_id()] = {
+			"node": mi, "block_id": str((item as Array)[1]), "keys": keys, "parts": parts, "xform": xform,
+		}
+
+	# --- 2. Visibility parents: kept when the parent merges into ONE chunk -------
+	for iid in cands.keys():
+		var cand: Dictionary = cands[iid]
+		var mi: MeshInstance3D = cand["node"]
+		if mi.visibility_parent.is_empty():
+			continue
+		var vp: Node = mi.get_node_or_null(mi.visibility_parent)
+		var pc = cands.get(vp.get_instance_id()) if vp != null else null
+		var parent_key := ""
+		if pc != null:
+			var pkeys: Array[String] = (pc as Dictionary)["keys"]
+			parent_key = pkeys[0]
+			for pk in pkeys:
+				if pk != parent_key:
+					parent_key = ""
+					break
+		if parent_key.is_empty():
+			cands.erase(iid)  # its parent stays a node, or splits: leave this one alone too
+			continue
+		var keys: Array[String] = cand["keys"]
+		for k in range(keys.size()):
+			keys[k] = "%s>%s" % [keys[k], parent_key]
+	# A node dropped above takes the nodes that hang on it along, however deep.
+	var dropped := true
+	while dropped:
+		dropped = false
+		for iid in cands.keys():
+			var mi: MeshInstance3D = (cands[iid] as Dictionary)["node"]
+			if mi.visibility_parent.is_empty():
+				continue
+			var vp: Node = mi.get_node_or_null(mi.visibility_parent)
+			if vp == null or not cands.has(vp.get_instance_id()):
+				cands.erase(iid)
+				dropped = true
+
+	# --- 3. One mesh per key ----------------------------------------------------
+	var groups: Dictionary = {}  # key -> {material, sig, sample, parent_key, spans: [[arrays, xform, block_id]]}
+	for iid in cands:
+		var cand: Dictionary = cands[iid]
+		var keys: Array[String] = cand["keys"]
+		var parts: Array = cand["parts"]
+		for k in range(keys.size()):
+			var g = groups.get(keys[k])
+			if g == null:
+				var part: Dictionary = parts[k]
+				g = {
+					"material": part["material"], "sig": part["sig"], "sample": cand["node"],
+					"parent_key": keys[k].get_slice(">", 1) if keys[k].contains(">") else "",
+					"spans": [],
+				}
+				groups[keys[k]] = g
+			((g as Dictionary)["spans"] as Array).append([(parts[k] as Dictionary)["arrays"], cand["xform"], cand["block_id"]])
+
+	var made: Dictionary = {}  # key -> merged MeshInstance3D
+	var failed := false
+	for key: String in groups:
+		var g: Dictionary = groups[key]
+		var built: Array = _concat_attached(g["spans"] as Array, int(g["sig"]), track_blocks)
+		if built.is_empty():
+			failed = true
+			break
+		var mesh := ArrayMesh.new()
+		var flags: int = (TINT_FORMAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT) if (built[0] as Array)[Mesh.ARRAY_CUSTOM0] != null else 0
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, built[0] as Array, [], {}, flags)
+		if mesh.get_surface_count() == 0:
+			failed = true
+			break
+		var sample: MeshInstance3D = g["sample"]
+		var out := MeshInstance3D.new()
+		out.name = "MergedAttached_%d" % made.size()
+		out.mesh = mesh
+		if g["material"] != null:
+			out.material_override = g["material"] as Material
+		out.cast_shadow = sample.cast_shadow
+		out.layers = sample.layers
+		out.gi_mode = sample.gi_mode
+		out.visibility_range_begin = sample.visibility_range_begin
+		out.visibility_range_end = sample.visibility_range_end
+		out.visibility_range_begin_margin = sample.visibility_range_begin_margin
+		out.visibility_range_end_margin = sample.visibility_range_end_margin
+		out.visibility_range_fade_mode = sample.visibility_range_fade_mode
+		out.set_meta(&"attached_merged", (g["spans"] as Array).size())
+		g["out"] = out
+		g["built"] = built
+		made[key] = out
+	if failed:
+		# Nothing has been touched yet: the nodes stay, correct, with more draws.
+		for key in made:
+			(made[key] as Node).free()
+		push_warning("[BlockMeshMerger] merge_attached: a surface failed to build under '%s'; nodes kept" % root.name)
+		return 0
+
+	for key: String in groups:
+		var g: Dictionary = groups[key]
+		var out: MeshInstance3D = g["out"]
+		root.add_child(out)
+		if track_blocks:
+			var built: Array = g["built"]
+			_register_tracked_mesh(root, out, built[1], built[2], built[3], built[4], true)
+		g.erase("built")
+	for key: String in groups:
+		var parent_key: String = (groups[key] as Dictionary)["parent_key"]
+		if not parent_key.is_empty() and made.has(parent_key):
+			var out: MeshInstance3D = made[key]
+			out.visibility_parent = out.get_path_to(made[parent_key] as Node)
+
+	var merged := 0
+	# Unhook every link first: a node freed while another still names it as its
+	# visibility parent is an engine error.
+	for iid in cands:
+		((cands[iid] as Dictionary)["node"] as MeshInstance3D).visibility_parent = NodePath()
+	# A node that holds other nodes stays, emptied: freeing it would take them with it
+	# (a skin's detail mesh under the skin's, a light, a nested block), and one of them
+	# may be a candidate further down this list.
+	for iid in cands:
+		var mi: MeshInstance3D = (cands[iid] as Dictionary)["node"]
+		merged += 1
+		if mi.get_child_count() > 0:
+			mi.mesh = null
+			continue
+		var holder: Node = mi.get_parent()
+		if holder != null:
+			holder.remove_child(mi)
+		mi.free()
+	return merged
+
+
+## Which arrays a surface carries, as bits (1 normal, 2 tangent, 4 colour, 8 uv,
+## 16 uv2, 32 packed tint), or -1 when merge_attached cannot take it.
+static func _attached_signature(arrays: Array) -> int:
+	if arrays.size() < Mesh.ARRAY_MAX or arrays[Mesh.ARRAY_VERTEX] == null \
+			or not (arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+		return -1
+	var n: int = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	if n == 0:
+		return -1
+	for ai in [Mesh.ARRAY_BONES, Mesh.ARRAY_WEIGHTS, Mesh.ARRAY_CUSTOM1, Mesh.ARRAY_CUSTOM2, Mesh.ARRAY_CUSTOM3]:
+		if arrays[ai] != null:
+			return -1
+	var sig := 0
+	if arrays[Mesh.ARRAY_NORMAL] != null:
+		if not (arrays[Mesh.ARRAY_NORMAL] is PackedVector3Array) or (arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array).size() != n:
+			return -1
+		sig |= 1
+	if arrays[Mesh.ARRAY_TANGENT] != null:
+		if not (arrays[Mesh.ARRAY_TANGENT] is PackedFloat32Array) or (arrays[Mesh.ARRAY_TANGENT] as PackedFloat32Array).size() != n * 4:
+			return -1
+		sig |= 2
+	if arrays[Mesh.ARRAY_COLOR] != null:
+		if not (arrays[Mesh.ARRAY_COLOR] is PackedColorArray) or (arrays[Mesh.ARRAY_COLOR] as PackedColorArray).size() != n:
+			return -1
+		sig |= 4
+	if arrays[Mesh.ARRAY_TEX_UV] != null:
+		if not (arrays[Mesh.ARRAY_TEX_UV] is PackedVector2Array) or (arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array).size() != n:
+			return -1
+		sig |= 8
+	if arrays[Mesh.ARRAY_TEX_UV2] != null:
+		if not (arrays[Mesh.ARRAY_TEX_UV2] is PackedVector2Array) or (arrays[Mesh.ARRAY_TEX_UV2] as PackedVector2Array).size() != n:
+			return -1
+		sig |= 16
+	if arrays[Mesh.ARRAY_CUSTOM0] != null:
+		if not (arrays[Mesh.ARRAY_CUSTOM0] is PackedFloat32Array) or (arrays[Mesh.ARRAY_CUSTOM0] as PackedFloat32Array).size() != n:
+			return -1
+		sig |= 32
+	return sig
+
+
+## Join the surfaces of one group. Returns [arrays, span block ids, span vertex counts,
+## span index counts, span centres], or [] when there is nothing to join. A tracked
+## join always carries colour and the packed tint (white, and "no tint"), because a
+## scorch writes both.
+static func _concat_attached(spans: Array, sig: int, track_blocks: bool) -> Array:
+	var has_n: bool = (sig & 1) != 0
+	var has_t: bool = (sig & 2) != 0
+	var has_c: bool = (sig & 4) != 0
+	var has_uv: bool = (sig & 8) != 0
+	var has_uv2: bool = (sig & 16) != 0
+	var has_c0: bool = (sig & 32) != 0
+	var V := PackedVector3Array()
+	var N := PackedVector3Array()
+	var T := PackedFloat32Array()
+	var C := PackedColorArray()
+	var UV := PackedVector2Array()
+	var UV2 := PackedVector2Array()
+	var C0 := PackedFloat32Array()
+	var I := PackedInt32Array()
+	var ids: Array[String] = []
+	var v_counts := PackedInt32Array()
+	var i_counts := PackedInt32Array()
+	var centers: Array[Vector3] = []
+	for span: Array in spans:
+		var a: Array = span[0]
+		var xf: Transform3D = span[1]
+		var src_v: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
+		var n: int = src_v.size()
+		var base: int = V.size()
+		V.append_array(xf * src_v)
+		if has_n:
+			# Normals turn with the inverse transpose, and must be unit length again
+			# when the block is scaled.
+			var nb: Basis = xf.basis.inverse().transposed()
+			var turned: PackedVector3Array = Transform3D(nb, Vector3.ZERO) * (a[Mesh.ARRAY_NORMAL] as PackedVector3Array)
+			if not nb.is_equal_approx(nb.orthonormalized()):
+				for k in range(n):
+					turned[k] = turned[k].normalized()
+			N.append_array(turned)
+		if has_t:
+			var src_t: PackedFloat32Array = a[Mesh.ARRAY_TANGENT]
+			var tb: Basis = xf.basis
+			var t_at: int = T.size()
+			T.resize(t_at + n * 4)
+			for k in range(n):
+				var tv: Vector3 = (tb * Vector3(src_t[k * 4], src_t[k * 4 + 1], src_t[k * 4 + 2])).normalized()
+				T[t_at + k * 4] = tv.x
+				T[t_at + k * 4 + 1] = tv.y
+				T[t_at + k * 4 + 2] = tv.z
+				T[t_at + k * 4 + 3] = src_t[k * 4 + 3]
+		if has_c:
+			C.append_array(a[Mesh.ARRAY_COLOR] as PackedColorArray)
+		elif track_blocks:
+			var white := PackedColorArray()
+			white.resize(n)
+			white.fill(Color.WHITE)
+			C.append_array(white)
+		if has_uv:
+			UV.append_array(a[Mesh.ARRAY_TEX_UV] as PackedVector2Array)
+		if has_uv2:
+			UV2.append_array(a[Mesh.ARRAY_TEX_UV2] as PackedVector2Array)
+		if has_c0:
+			C0.append_array(a[Mesh.ARRAY_CUSTOM0] as PackedFloat32Array)
+		elif track_blocks:
+			var none := PackedFloat32Array()
+			none.resize(n)
+			C0.append_array(none)
+		var n_idx := 0
+		var i_at: int = I.size()
+		if a[Mesh.ARRAY_INDEX] != null and not (a[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
+			var src_i: PackedInt32Array = a[Mesh.ARRAY_INDEX]
+			n_idx = src_i.size()
+			I.resize(i_at + n_idx)
+			for k in range(n_idx):
+				I[i_at + k] = src_i[k] + base
+		else:
+			n_idx = n - (n % 3)
+			I.resize(i_at + n_idx)
+			for k in range(n_idx):
+				I[i_at + k] = base + k
+		ids.append(str(span[2]))
+		v_counts.append(n)
+		i_counts.append(n_idx)
+		centers.append(xf.origin)
+	if V.is_empty() or I.is_empty():
+		return []
+	var out: Array = []
+	out.resize(Mesh.ARRAY_MAX)
+	out[Mesh.ARRAY_VERTEX] = V
+	if has_n:
+		out[Mesh.ARRAY_NORMAL] = N
+	if has_t:
+		out[Mesh.ARRAY_TANGENT] = T
+	if not C.is_empty():
+		out[Mesh.ARRAY_COLOR] = C
+	if has_uv:
+		out[Mesh.ARRAY_TEX_UV] = UV
+	if has_uv2:
+		out[Mesh.ARRAY_TEX_UV2] = UV2
+	if not C0.is_empty():
+		out[Mesh.ARRAY_CUSTOM0] = C0
+	out[Mesh.ARRAY_INDEX] = I
+	return [out, ids, v_counts, i_counts, centers]
 
 
 ## Clear any active per-block tint overlay applied by `tint_blocks()`, cleanly
@@ -1600,6 +2236,7 @@ static func restore_all(root: Node) -> int:
 					restored_ids[bid] = true
 				for bid in overlay_map:
 					restored_ids[bid] = true
+				buf.erase("pending_hide")  # they are undone with everything else
 				buf["vertices"] = (buf["orig_vertices"] as PackedVector3Array).duplicate()
 				buf["indices"] = (buf["orig_indices"] as PackedInt32Array).duplicate()
 				buf["colors"] = (buf["orig_colors"] as PackedColorArray).duplicate()
@@ -1620,6 +2257,7 @@ static func _commit_surface_buffer(mi: MeshInstance3D, surface_idx: int, buf: Di
 	var am := mi.mesh as ArrayMesh
 	if am == null:
 		return
+	_flush_pending_hides(buf)
 	var arrays: Array = buf["arrays"]
 	arrays[Mesh.ARRAY_VERTEX] = buf["vertices"]
 	var idxs: PackedInt32Array = buf["indices"]
@@ -1634,6 +2272,7 @@ static func _commit_surface_buffer(mi: MeshInstance3D, surface_idx: int, buf: Di
 
 	am.clear_surfaces()
 	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, int(buf.get("fmt_flags", 0)))
+	buf.erase("layout")  # a new surface: read its format again before editing in place
 	var mat: Material = buf.get("material") as Material
 	if mat != null and am.get_surface_count() > surface_idx:
 		am.surface_set_material(surface_idx, mat)

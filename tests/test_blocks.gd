@@ -794,6 +794,21 @@ func _test_unregister_many() -> void:
 		"...and leaves the same buckets")
 	_assert(regs[1].unregister_many([]) == 0, "An empty batch is a no-op")
 
+	# A category bucket is handed out as a fresh Array, in the order blocks registered.
+	var props: Array = regs[1].get_blocks_by_category(BlockCategories.PROP)
+	var in_order := true
+	var last_n := -1
+	for pb in props:
+		var n_i: int = int((pb as Block).block_id.trim_prefix("bulk_"))
+		if n_i <= last_n:
+			in_order = false
+		last_n = n_i
+	_assert(in_order and props.size() > 3, "A category's blocks come back in registration order (%d)" % props.size())
+	var props_n: int = props.size()
+	props.clear()
+	_assert(regs[1].get_blocks_by_category(BlockCategories.PROP).size() == props_n,
+		"...and emptying the Array handed out leaves the registry's bucket alone")
+
 	for reg in regs:
 		reg.free()
 

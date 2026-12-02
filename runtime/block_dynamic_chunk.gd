@@ -18,6 +18,8 @@ const DEFAULT_MIN_SHATTER_BLOCKS := 3
 const DEFAULT_LIFETIME := 9.0
 const DEFAULT_SHRINK_WINDOW := 1.2
 const SHATTER_GRACE_SEC := 0.16
+## The fastest a blast may throw a piece, metres a second.
+const MAX_BLAST_KICK := 11.0
 
 ## Lightweight material cache keyed by visual signature so tumbling chunks
 ## share StandardMaterial3D instances instead of allocating per block.
@@ -50,6 +52,10 @@ var _shape_count: int = 0
 ##   "lifetime": float (default 9.0 s)
 ##   "shrink_window": float (default 1.2 s)
 ##   "cast_shadow": bool (default false)
+##   "blast_origin": Vector3 and "blast_force": float (default 0, no shove): the blast
+##       that freed the piece shoves it away, by force over the piece's mass, fading to
+##       nothing at "blast_reach" metres (default 12). A light piece is thrown; a heavy
+##       one only topples.
 static func create_from_island(island: Dictionary, config: Dictionary = {}) -> BlockDynamicChunk:
 	var chunk := BlockDynamicChunk.new()
 	chunk.name = "DynamicChunk"
@@ -138,8 +144,27 @@ static func create_from_island(island: Dictionary, config: Dictionary = {}) -> B
 	var out_vec := Vector3(com.x - pivot.x, 0.0, com.z - pivot.z)
 	var out_dir: Vector3 = out_vec.normalized() if out_vec.length_squared() > 0.01 else Vector3.ZERO
 	chunk.linear_velocity = out_dir * clampf(0.55 + overhang * 0.18, 0.35, 2.2) + Vector3(0.0, -0.75, 0.0)
+	chunk.linear_velocity += blast_kick(com, total_mass, config)
 
 	return chunk
+
+
+## The velocity a blast gives a piece of `mass` whose centre of mass is `com`: away from
+## config "blast_origin" and a little up, "blast_force" over the mass, fading with distance
+## out to "blast_reach". Zero without a force or an origin.
+static func blast_kick(com: Vector3, mass: float, config: Dictionary) -> Vector3:
+	var force: float = float(config.get("blast_force", 0.0))
+	if force <= 0.0 or not (config.get("blast_origin") is Vector3):
+		return Vector3.ZERO
+	var away: Vector3 = com - (config["blast_origin"] as Vector3)
+	var dist: float = away.length()
+	var reach: float = maxf(float(config.get("blast_reach", 12.0)), 0.5)
+	if dist >= reach:
+		return Vector3.ZERO
+	var dir: Vector3 = (away / dist) if dist > 0.05 else Vector3.UP
+	dir = (dir + Vector3(0.0, 0.35, 0.0)).normalized()
+	var speed: float = minf(force * (1.0 - dist / reach) / maxf(mass, 0.5), MAX_BLAST_KICK)
+	return dir * speed
 
 
 ## @rate physics: Rigid chunk impact shatter detection & shrink-out lifecycle

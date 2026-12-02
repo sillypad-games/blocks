@@ -29,10 +29,15 @@ func _ready() -> void:
 	await _test_mesh_merger_tracking_is_opt_in()
 	await _test_mesh_merger_batch_edit()
 	_test_mesh_merger_two_span_block()
+	await _test_mesh_merger_in_place_edits()
+	await _test_mesh_merger_attached()
 	await _test_destruction_blast_hp_and_immunity()
 	await _test_destruction_four_pillar_collapse_and_reset()
 	await _test_destruction_explosive_chains_and_registry_overload()
 	await _test_destruction_world_cache()
+	await _test_destruction_deferred_scorch()
+	await _test_destruction_hp_by_thickness()
+	_test_dynamic_chunk_blast_kick()
 
 	print("")
 	print("=".repeat(60))
@@ -540,6 +545,370 @@ func _test_mesh_merger_two_span_block() -> void:
 	asm.free()
 
 
+# What the renderer holds for surface 0 of `am`, as the engine encoded it. The headless
+# renderer keeps the bytes it was given and ignores a region update, which is what lets
+# the test below replay the updates itself and compare with a real rebuild.
+func _surface_bytes(am: ArrayMesh) -> Dictionary:
+	return RenderingServer.mesh_get_surface(am.get_rid(), 0)
+
+
+func _test_mesh_merger_in_place_edits() -> void:
+	_section("BlockMeshMerger — Edits In Place (region uploads match a rebuild, byte for byte)")
+
+	var asm := Node3D.new()
+	asm.name = "InPlaceAsm"
+	add_child(asm)
+	var blocks: Array = []
+	for i in range(6):
+		var b := _make_box("inplace_%d" % i, Vector3(1, 1, 1), Vector3(float(i), 0.5, 0.0),
+			PackedStringArray(["destructible"]), "brick")
+		if i == 4:
+			b.color_tint = Color(0.9, 0.4, 0.2)  # a block with a packed tint of its own
+		blocks.append(b)
+		BlockBuilder.build(b, asm)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(asm, blocks, true)
+	var indices := BlockMeshMerger.collect_destruct_indices(asm)
+	var idx: Dictionary = indices[0]
+	var mi: MeshInstance3D = (idx[blocks[0].block_id] as Array)[0]["mesh"] as MeshInstance3D
+	var am := mi.mesh as ArrayMesh
+	var buf: Dictionary = (mi.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var before: Dictionary = _surface_bytes(am)
+	var vertex_bytes: PackedByteArray = (before["vertex_data"] as PackedByteArray).duplicate()
+	var attr_bytes: PackedByteArray = (before["attribute_data"] as PackedByteArray).duplicate()
+	_assert(not vertex_bytes.is_empty() and not attr_bytes.is_empty(),
+		"The renderer hands back the surface's vertex and attribute bytes")
+
+	BlockMeshMerger.region_edits = 1
+	BlockMeshMerger.region_log_on = true
+	BlockMeshMerger.region_log.clear()
+	var tint := Color(0.2, 0.9, 0.4, 1.0)
+	BlockMeshMerger.apply_batch_updates(null, [blocks[0].block_id, blocks[3].block_id],
+		{blocks[1].block_id: 0.5, blocks[4].block_id: 0.35}, {blocks[2].block_id: tint}, indices)
+	# A second paint of a block already painted takes the bytes kept on its record.
+	BlockMeshMerger.apply_batch_updates(null, [], {blocks[1].block_id: 0.8}, {}, indices)
+	BlockMeshMerger.region_log_on = false
+	BlockMeshMerger.region_edits = 0
+
+	var log: Array = BlockMeshMerger.region_log.duplicate()
+	BlockMeshMerger.region_log.clear()
+	var vertex_uploads := 0
+	var vertex_upload_bytes := 0
+	var attr_uploads := 0
+	var in_bounds := true
+	for entry: Array in log:
+		var data: PackedByteArray = entry[3]
+		var target: PackedByteArray = vertex_bytes if int(entry[1]) == 0 else attr_bytes
+		var off: int = int(entry[2])
+		if not is_same(entry[0], am) or off < 0 or off + data.size() > target.size():
+			in_bounds = false
+			continue
+		for k in range(data.size()):
+			target[off + k] = data[k]
+		if int(entry[1]) == 0:
+			vertex_bytes = target
+			vertex_uploads += 1
+			vertex_upload_bytes += data.size()
+		else:
+			attr_bytes = target
+			attr_uploads += 1
+	_assert(in_bounds, "Every upload lands inside the surface's own buffers")
+	# Blocks 0 and 3 do not touch in the buffer: two runs, each as long as its block and
+	# no longer. Nothing of the chunk between them is read or sent.
+	var hidden_verts: int = 0
+	for hid: String in [blocks[0].block_id, blocks[3].block_id]:
+		for hrec: Dictionary in (idx[hid] as Array):
+			hidden_verts += int(hrec["v_count"])
+	_assert(vertex_uploads == 2, "Two hidden blocks that do not touch are two vertex uploads (got %d)" % vertex_uploads)
+	_assert(vertex_upload_bytes == hidden_verts * 12,
+		"...of exactly the hidden vertices' bytes (%d sent, %d hidden)" % [vertex_upload_bytes, hidden_verts * 12])
+	_assert(not buf.has("vbytes"), "No byte copy of the chunk is kept to hide from")
+	_assert(attr_uploads == 4, "Each painted block span is one attribute upload (got %d)" % attr_uploads)
+	_assert((_surface_bytes(am)["vertex_data"] as PackedByteArray) == (before["vertex_data"] as PackedByteArray),
+		"The surface itself was not rebuilt")
+
+	# What a rebuild of the same edits gives: the tracked buffer, committed whole.
+	_assert((buf.get("pending_hide", []) as Array).size() == 2,
+		"An in-place hide leaves the tracked vertex array for a rebuild to bring up to date")
+	BlockMeshMerger._flush_pending_hides(buf)
+	var want_arrays: Array = (buf["arrays"] as Array).duplicate()
+	want_arrays[Mesh.ARRAY_VERTEX] = buf["vertices"]
+	want_arrays[Mesh.ARRAY_COLOR] = buf["colors"]
+	want_arrays[Mesh.ARRAY_CUSTOM0] = buf["custom0"]
+	var want_mesh := ArrayMesh.new()
+	want_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, want_arrays, [], {}, int(buf["fmt_flags"]))
+	var want: Dictionary = _surface_bytes(want_mesh)
+	_assert(int(want["format"]) == int(before["format"]), "A rebuild keeps the surface's format")
+	_assert(vertex_bytes == (want["vertex_data"] as PackedByteArray),
+		"Replayed vertex uploads equal the rebuilt vertex buffer")
+	_assert(attr_bytes == (want["attribute_data"] as PackedByteArray),
+		"Replayed attribute uploads equal the rebuilt attribute buffer (colour, uv, packed tint)")
+	_assert((buf["hidden_blocks"] as Dictionary).has(blocks[0].block_id)
+		and is_equal_approx(float((buf["scorch_levels"] as Dictionary)[blocks[1].block_id]), 0.8),
+		"...and the buffer's own record of what is hidden and scorched is the same either way")
+
+	# A surface the in-place path does not know is rebuilt, and says so by changing.
+	var restored := BlockMeshMerger.restore_all(asm)
+	_assert(restored == 5, "restore_all puts every edited block back (got %d)" % restored)
+	_assert((_surface_bytes(am)["vertex_data"] as PackedByteArray) == (before["vertex_data"] as PackedByteArray)
+		and (_surface_bytes(am)["attribute_data"] as PackedByteArray) == (before["attribute_data"] as PackedByteArray),
+		"After restore_all the surface is byte for byte what the merge built")
+
+	asm.queue_free()
+	await get_tree().process_frame
+
+
+# A flat quad of `cols` x 1 cells in the XY plane, 1 m wide, centred on the origin.
+func _quad_strip(cols: int, with_color: bool = false) -> ArrayMesh:
+	var v := PackedVector3Array()
+	var n := PackedVector3Array()
+	var uv := PackedVector2Array()
+	var c := PackedColorArray()
+	var idx := PackedInt32Array()
+	for i in range(cols):
+		var x0: float = -0.5 + float(i) / float(cols)
+		var x1: float = -0.5 + float(i + 1) / float(cols)
+		var base: int = v.size()
+		for p in [Vector3(x0, -0.5, 0.0), Vector3(x1, -0.5, 0.0), Vector3(x1, 0.5, 0.0), Vector3(x0, 0.5, 0.0)]:
+			v.append(p)
+			n.append(Vector3(0, 0, 1))
+			uv.append(Vector2(p.x + 0.5, p.y + 0.5))
+			c.append(Color(0.5, 0.6, 0.7, 1.0))
+		idx.append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = v
+	arrays[Mesh.ARRAY_NORMAL] = n
+	arrays[Mesh.ARRAY_TEX_UV] = uv
+	if with_color:
+		arrays[Mesh.ARRAY_COLOR] = c
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return m
+
+
+func _test_mesh_merger_attached() -> void:
+	_section("BlockMeshMerger — Attached Meshes (a block's skin goes where the block goes)")
+
+	var asm := Node3D.new()
+	asm.name = "AttachedAsm"
+	asm.position = Vector3(100.0, 0.0, 0.0)  # the root is not at the origin
+	add_child(asm)
+	var mat_a := StandardMaterial3D.new()
+	var mat_b := StandardMaterial3D.new()
+	var blocks: Array = []
+	var items: Array = []
+	var near_nodes: Array = []
+	for i in range(3):
+		var b := _make_box("skinned_%d" % i, Vector3(1, 1, 1), Vector3(float(i) * 2.0, 0.5, 0.0),
+			PackedStringArray(["destructible"]), "brick")
+		blocks.append(b)
+		BlockBuilder.build(b, asm)
+		# A small trim (one quad, no colour of its own) on every block...
+		var trim := MeshInstance3D.new()
+		trim.name = "Trim"
+		trim.mesh = _quad_strip(1)
+		trim.material_override = mat_a
+		trim.position = Vector3(0.0, 0.0, 0.6)
+		b.node.add_child(trim)
+		items.append([trim, b.block_id])
+		# ...and a near / far pair, the near one shown while the far one is too close.
+		var far := MeshInstance3D.new()
+		far.name = "Far"
+		far.mesh = _quad_strip(1, true)
+		far.material_override = mat_b
+		far.visibility_range_begin = 30.0
+		b.node.add_child(far)
+		var near := MeshInstance3D.new()
+		near.name = "Near"
+		near.mesh = _quad_strip(100, true)  # 400 vertices: over ATTACHED_PAINT_MAX_VERTS
+		near.material_override = mat_b
+		near.visibility_range_end = 31.0
+		b.node.add_child(near)
+		near.visibility_parent = near.get_path_to(far)
+		items.append([far, b.block_id])
+		items.append([near, b.block_id])
+		near_nodes.append(near)
+	# One node that cannot be merged: its visibility parent is not among the items.
+	var orphan_parent := MeshInstance3D.new()
+	orphan_parent.mesh = _quad_strip(1)
+	blocks[0].node.add_child(orphan_parent)
+	var orphan := MeshInstance3D.new()
+	orphan.name = "Orphan"
+	orphan.mesh = _quad_strip(1)
+	blocks[0].node.add_child(orphan)
+	orphan.visibility_parent = orphan.get_path_to(orphan_parent)
+	items.append([orphan, blocks[0].block_id])
+	await get_tree().process_frame
+
+	BlockMeshMerger.merge(asm, blocks, true)
+	var merged := BlockMeshMerger.merge_attached(asm, items, true, 16.0)
+	_assert(merged == 9, "Nine attached nodes merged away, the orphan left alone (got %d)" % merged)
+	_assert(is_instance_valid(orphan) and orphan.get_parent() == blocks[0].node,
+		"A node whose visibility parent is not being merged stays as it was")
+	_assert(not is_instance_valid(near_nodes[0]), "Merged nodes are freed")
+
+	var outs: Array = []
+	for child in asm.get_children():
+		if child is MeshInstance3D and child.has_meta(&"attached_merged"):
+			outs.append(child)
+	_assert(outs.size() == 3, "Three groups: the trims, the far meshes, the near meshes (got %d)" % outs.size())
+	var out_trim: MeshInstance3D = null
+	var out_far: MeshInstance3D = null
+	var out_near: MeshInstance3D = null
+	for o: MeshInstance3D in outs:
+		if o.material_override == mat_a:
+			out_trim = o
+		elif o.visibility_range_begin > 0.0:
+			out_far = o
+		else:
+			out_near = o
+	_assert(out_trim != null and out_far != null and out_near != null,
+		"Each group keeps its material and its visibility range")
+	_assert(out_near != null and out_far != null and out_near.get_node_or_null(out_near.visibility_parent) == out_far,
+		"The near chunk's visibility parent is the far chunk")
+
+	var idx: Dictionary = asm.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)
+	var recs: Array = idx[blocks[1].block_id]
+	var attached_recs := 0
+	for rec: Dictionary in recs:
+		if rec.has("attached"):
+			attached_recs += 1
+	_assert(recs.size() == 4 and attached_recs == 3,
+		"A block is indexed in its own mesh and in all three attached ones (%d records, %d attached)" % [recs.size(), attached_recs])
+
+	# Vertices land where the node drew them: block 1 stands at x = 2, its trim 0.6 in front.
+	var trim_buf: Dictionary = (out_trim.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var trim_rec: Dictionary = {}
+	for rec: Dictionary in recs:
+		if is_same(rec["mesh"], out_trim):
+			trim_rec = rec
+	var tv: PackedVector3Array = trim_buf["vertices"]
+	var first: Vector3 = tv[int(trim_rec["v_start"])]
+	_assert(first.is_equal_approx(Vector3(1.5, 0.0, 0.6)),
+		"Attached vertices are in the root's space (got %s)" % str(first))
+	var trim_arrays: Array = (out_trim.mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(trim_arrays[Mesh.ARRAY_COLOR] != null and trim_arrays[Mesh.ARRAY_CUSTOM0] != null,
+		"A tracked attached mesh carries colour and the packed tint even when its source had neither")
+
+	# Hide, scorch: the block's attached spans go with it.
+	var id_hide: String = blocks[1].block_id
+	var id_scorch: String = blocks[2].block_id
+	BlockMeshMerger.apply_batch_updates(asm, [id_hide], {id_scorch: 0.6}, {})
+	var hidden_everywhere := true
+	for o: MeshInstance3D in outs:
+		var b: Dictionary = (o.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+		if not (b["hidden_blocks"] as Dictionary).has(id_hide):
+			hidden_everywhere = false
+	_assert(hidden_everywhere, "Hiding a block hides it in every attached mesh")
+	tv = trim_buf["vertices"]
+	_assert(tv[int(trim_rec["v_start"])] == Vector3.ZERO, "...its attached vertices are collapsed")
+	var near_buf: Dictionary = (out_near.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	_assert((trim_buf["scorch_levels"] as Dictionary).has(id_scorch),
+		"A small attached span is scorched with its block")
+	_assert(not (near_buf["scorch_levels"] as Dictionary).has(id_scorch),
+		"A span over ATTACHED_PAINT_MAX_VERTS is not painted")
+
+	var restored := BlockMeshMerger.restore_all(asm)
+	_assert(restored == 2, "restore_all restores attached meshes with the rest (got %d)" % restored)
+	tv = trim_buf["vertices"]
+	_assert(tv[int(trim_rec["v_start"])].is_equal_approx(Vector3(1.5, 0.0, 0.6)), "...vertices back in place")
+
+	# The destruction system needs nothing new: a blast hides the attached spans too.
+	BlockCollisionMerger.merge(asm, blocks)
+	var destruction := BlockDestructionSystem.new()
+	destruction.setup(asm, blocks, {"ground_y": 0.0, "use_structural_fea": false})
+	var res: Dictionary = destruction.apply_blast(asm.to_global(Vector3(0.0, 0.5, 0.0)), 0.8, 500.0)
+	_assert((res.get("destroyed", []) as Array).size() == 1, "A blast destroys the one block it reaches")
+	var prof: Dictionary = destruction.get_last_blast_profile()
+	var prof_keys_ok := true
+	for pk: String in ["damage_ms", "solve_ms", "mesh_ms", "collision_ms", "nodes_ms", "registry_ms", "total_ms"]:
+		if not prof.has(pk) or float(prof[pk]) < 0.0:
+			prof_keys_ok = false
+	_assert(prof_keys_ok and int(prof.get("removed", -1)) == 1,
+		"get_last_blast_profile says where the blast's time went and that it removed 1 block")
+	var parts_ms: float = float(prof["damage_ms"]) + float(prof["solve_ms"]) + float(prof["mesh_ms"]) \
+		+ float(prof["collision_ms"]) + float(prof["nodes_ms"]) + float(prof["registry_ms"])
+	_assert(absf(parts_ms - float(prof["total_ms"])) < 0.01, "...and its parts add up to its total")
+	var mesh_prof: Dictionary = BlockMeshMerger.last_batch_profile
+	_assert(int(mesh_prof.get("hide_spans", 0)) >= 3 and int(mesh_prof.get("surfaces", 0)) >= 2,
+		"The mesh edit's own profile counts the block's spans (its box, its trim, its skin: %d spans on %d surfaces)" % [
+			int(mesh_prof.get("hide_spans", 0)), int(mesh_prof.get("surfaces", 0))])
+	_assert((trim_buf["hidden_blocks"] as Dictionary).has(blocks[0].block_id)
+		and (near_buf["hidden_blocks"] as Dictionary).has(blocks[0].block_id),
+		"...and its trim and skin are hidden with it")
+	destruction.reset_all()
+	_assert(not (trim_buf["hidden_blocks"] as Dictionary).has(blocks[0].block_id), "reset_all brings them back")
+
+	# Untracked: fewer draws and nothing else.
+	var plain := Node3D.new()
+	plain.name = "PlainAttached"
+	add_child(plain)
+	var plain_items: Array = []
+	for i in range(4):
+		var holder := Node3D.new()
+		holder.position = Vector3(float(i), 0.0, 0.0)
+		plain.add_child(holder)
+		var q := MeshInstance3D.new()
+		q.mesh = _quad_strip(1)
+		q.material_override = mat_a
+		holder.add_child(q)
+		plain_items.append([q, "plain_%d" % i])
+	await get_tree().process_frame
+	_assert(BlockMeshMerger.merge_attached(plain, plain_items) == 4, "An untracked merge takes the nodes too")
+	_assert(not plain.has_meta(BlockMeshMerger.META_DESTRUCT_INDEX), "...and builds no index")
+	var plain_out: MeshInstance3D = null
+	for child in plain.get_children():
+		if child is MeshInstance3D:
+			plain_out = child
+	_assert(plain_out != null and not plain_out.has_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS)
+		and (plain_out.mesh as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_COLOR] == null,
+		"...keeps no buffers and adds no colour channel the source did not have")
+
+	# A skin node that holds another skin node (a model's body with its trim under it):
+	# both merge, and freeing the outer one must not take the inner one's turn with it.
+	var nest := Node3D.new()
+	nest.name = "NestedAttached"
+	add_child(nest)
+	var nest_holder := Node3D.new()
+	nest.add_child(nest_holder)
+	var outer := MeshInstance3D.new()
+	outer.name = "Outer"
+	outer.mesh = _quad_strip(1)
+	outer.material_override = mat_a
+	nest_holder.add_child(outer)
+	var inner := MeshInstance3D.new()
+	inner.name = "Inner"
+	inner.mesh = _quad_strip(2)
+	inner.material_override = mat_a
+	inner.position = Vector3(0.0, 1.0, 0.0)
+	outer.add_child(inner)
+	var keeper := Node3D.new()  # something that is not a mesh and must keep its place
+	keeper.name = "Keeper"
+	keeper.position = Vector3(0.0, 2.0, 0.0)
+	outer.add_child(keeper)
+	await get_tree().process_frame
+	var keeper_at: Vector3 = keeper.global_position
+	var nested := BlockMeshMerger.merge_attached(nest, [[outer, "nest_block"], [inner, "nest_block"]], true, 16.0)
+	await get_tree().process_frame
+	_assert(nested == 2, "A skin node and the skin node under it both merge (got %d)" % nested)
+	_assert(is_instance_valid(outer) and outer.mesh == null,
+		"The outer one is emptied, not freed: it still holds a node")
+	_assert(is_instance_valid(keeper) and keeper.global_position.is_equal_approx(keeper_at),
+		"...and what it holds stays where it was")
+	var nest_idx: Dictionary = nest.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX, {})
+	var nest_verts := 0
+	for nrec: Dictionary in (nest_idx.get("nest_block", []) as Array):
+		nest_verts += int(nrec["v_count"])
+	_assert(nest_verts == 4 + 8, "Both nodes' vertices are filed under the block (got %d)" % nest_verts)
+
+	asm.queue_free()
+	plain.queue_free()
+	nest.queue_free()
+	await get_tree().process_frame
+
+
 # =========================================================================
 # 3. BlockDestructionSystem Tests
 # =========================================================================
@@ -860,3 +1229,216 @@ func _test_destruction_world_cache() -> void:
 		"reset_all restores the blocks")
 
 	root.free()
+
+
+# The scorch level a tracked mesh under `root` has on record for `block_id` (0 = none).
+func _scorch_on_record(root: Node, block_id: String) -> float:
+	var worst := 0.0
+	var stack: Array = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D and n.has_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS):
+			for buf: Dictionary in (n.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array):
+				worst = maxf(worst, float((buf["scorch_levels"] as Dictionary).get(block_id, 0.0)))
+		for c in n.get_children():
+			stack.append(c)
+	return worst
+
+
+func _test_destruction_deferred_scorch() -> void:
+	_section("BlockDestructionSystem — defer_scorch (char marks land a frame after the blast)")
+
+	var root := Node3D.new()
+	root.name = "DeferScorchRoot"
+	add_child(root)
+	var blocks: Array = []
+	blocks.append(_make_box("ds_floor", Vector3(20, 1, 20), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete"))
+	blocks.append(_make_box("ds_near", Vector3(1, 1, 1), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 40.0}))
+	blocks.append(_make_box("ds_tough", Vector3(1, 1, 1), Vector3(2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0}))
+	blocks.append(_make_box("ds_far", Vector3(1, 1, 1), Vector3(-2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0}))
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+	var near: Block = blocks[1]
+	var tough: Block = blocks[2]
+	var far: Block = blocks[3]
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0, "defer_scorch": true})
+	var res := sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	_assert(sys.is_destroyed(near.block_id) and (res["destroyed"] as Array).size() == 1,
+		"The blast still removes its block at once")
+	_assert((res["scorched"] as Dictionary).has(tough.block_id) and (res["scorched"] as Dictionary).has(far.block_id),
+		"...and still reports which blocks it charred")
+	_assert(_scorch_on_record(root, tough.block_id) == 0.0 and sys.get_pending_scorch_count() == 2,
+		"No char mark is painted in the blast's own call: two blocks wait (got %d)" % sys.get_pending_scorch_count())
+	_assert(sys.apply_deferred_scorch() == 0 and sys.get_pending_scorch_count() == 2,
+		"In the frame of the blast the marks stay waiting")
+
+	# One of the two is destroyed before its mark is painted: it gets none.
+	sys.apply_blast(far.position, 0.6, 5000.0)
+	_assert(sys.is_destroyed(far.block_id), "A second blast destroys one of the waiting blocks")
+	await get_tree().process_frame
+	sys.poll_fracture_results()
+	_assert(sys.get_pending_scorch_count() == 0, "A later frame's poll paints what was waiting")
+	_assert(_scorch_on_record(root, tough.block_id) > 0.2,
+		"The surviving block carries its char mark (%.2f)" % _scorch_on_record(root, tough.block_id))
+	_assert(_scorch_on_record(root, far.block_id) == 0.0, "A block destroyed while it waited is not painted")
+
+	# reset_all drops marks that are still waiting; force paints without waiting a frame.
+	sys.reset_all()
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	_assert(sys.get_pending_scorch_count() >= 1 and sys.apply_deferred_scorch(true) >= 1,
+		"apply_deferred_scorch(true) paints in the same frame")
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 10.0)
+	sys.reset_all()
+	_assert(sys.get_pending_scorch_count() == 0 and _scorch_on_record(root, tough.block_id) == 0.0,
+		"reset_all clears marks that were waiting, and the ones already painted")
+
+	# Off by default: the mark is there when apply_blast returns.
+	var plain := BlockDestructionSystem.new()
+	plain.setup(root, blocks, {"ground_y": 0.0})
+	plain.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	_assert(plain.get_pending_scorch_count() == 0 and _scorch_on_record(root, tough.block_id) > 0.2,
+		"Without defer_scorch a blast paints its marks in the same call")
+	plain.reset_all()
+	root.queue_free()
+	await get_tree().process_frame
+
+
+
+
+func _test_destruction_hp_by_thickness() -> void:
+	_section("BlockDestructionSystem — hp_by_thickness, material_hp and edge_damage")
+
+	# How thick a block is to a blast.
+	var post_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.25, 3.0, 0.25))
+	var rail_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.12, 0.12, 2.0))
+	var plank_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.12, 0.4, 2.0))
+	var slab_t: float = BlockDestructionSystem.structural_thickness(Vector3(10.0, 0.4, 10.0))
+	_assert(is_equal_approx(post_t, 0.25), "A square post is as thick as it is wide (%.3f)" % post_t)
+	_assert(is_equal_approx(BlockDestructionSystem.structural_thickness(Vector3(3.0, 0.25, 0.25)), post_t),
+		"Thickness does not depend on which way the block lies")
+	_assert(plank_t > rail_t and plank_t < 0.4, "A plank is thicker than a rail as thin, thinner than its width (%.3f)" % plank_t)
+	_assert(slab_t > 0.4 and slab_t < 2.0, "A wide slab is far thinner than a pillar its width (%.3f)" % slab_t)
+
+	var root := Node3D.new()
+	root.name = "ThicknessRoot"
+	add_child(root)
+	var blocks: Array = []
+	blocks.append(_make_box("th_floor", Vector3(30, 1, 30), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete"))
+	blocks.append(_make_box("th_rail", Vector3(0.05, 1, 0.05), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_post", Vector3(0.25, 1, 0.25), Vector3(1, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_pillar", Vector3(2, 2, 2), Vector3(3.5, 1, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_marked", Vector3(2, 2, 2), Vector3(-3.5, 1, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 80.0}))
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+	var rail: Block = blocks[1]
+	var post: Block = blocks[2]
+	var pillar: Block = blocks[3]
+	var marked: Block = blocks[4]
+
+	# Off (the default): every wood block has wood's HP.
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0})
+	_assert(sys.get_block_hp(rail.block_id) == 35.0 and sys.get_block_hp(pillar.block_id) == 35.0,
+		"Without hp_by_thickness a rail and a pillar of wood have the same HP")
+
+	# On: HP follows thickness; a written params.hp is left alone.
+	sys.setup(root, blocks, {"ground_y": 0.0, "hp_by_thickness": true})
+	_assert(is_equal_approx(sys.get_block_hp(post.block_id), 35.0),
+		"A block as thick as thickness_ref has its material's HP (%.1f)" % sys.get_block_hp(post.block_id))
+	_assert(is_equal_approx(sys.get_block_hp(rail.block_id), 7.0),
+		"A rail a fifth as thick has a fifth of it (%.1f)" % sys.get_block_hp(rail.block_id))
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 280.0),
+		"A pillar eight times as thick has eight times it (%.1f)" % sys.get_block_hp(pillar.block_id))
+	_assert(sys.get_block_hp(marked.block_id) == 80.0, "A block's own params.hp is taken as written")
+	var entry: Dictionary = sys.get_block_entry(pillar.block_id)
+	_assert(is_equal_approx(float(entry.get("thickness", 0.0)), 2.0) and is_equal_approx(float(entry.get("max_hp", 0.0)), 280.0),
+		"A block's entry reports its thickness and its full HP")
+
+	# One blast takes the thin things and only wounds the thick one, which takes three more.
+	var res := sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 100.0)
+	_assert(sys.is_destroyed(rail.block_id) and sys.is_destroyed(post.block_id) and (res["destroyed"] as Array).size() == 2,
+		"A blast destroys the rail and the post beside it")
+	_assert(not sys.is_destroyed(pillar.block_id) and pillar.block_id in res["damaged"]
+		and is_equal_approx(sys.get_block_hp(pillar.block_id), 215.0),
+		"The pillar two metres off is wounded, not destroyed (hp=%.1f)" % sys.get_block_hp(pillar.block_id))
+	var more: int = 0
+	while not sys.is_destroyed(pillar.block_id) and more < 10:
+		sys.apply_blast(pillar.position, 2.0, 100.0)
+		more += 1
+	_assert(more == 3, "It takes three more direct blasts to bring the pillar down (took %d)" % more)
+
+	# reset_all gives every block its thickness HP back.
+	sys.reset_all()
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 280.0) and is_equal_approx(sys.get_block_hp(rail.block_id), 7.0),
+		"reset_all restores HP by thickness")
+
+	# thickness_ref and the game's own material table.
+	sys.setup(root, blocks, {"ground_y": 0.0, "hp_by_thickness": true, "thickness_ref": 0.5, "material_hp": {"wood": 100.0}})
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 400.0) and is_equal_approx(sys.get_block_hp(post.block_id), 50.0),
+		"material_hp and thickness_ref set the scale (pillar %.1f, post %.1f)" % [
+			sys.get_block_hp(pillar.block_id), sys.get_block_hp(post.block_id)])
+
+	# edge_damage: what is left of a blast at its rim. The marked block's face is 3 m from
+	# the blast, three quarters of the way out.
+	sys.setup(root, blocks, {"ground_y": 0.0})
+	sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 40.0)
+	var hp_default: float = sys.get_block_hp(marked.block_id)
+	sys.setup(root, blocks, {"ground_y": 0.0, "edge_damage": 0.0})
+	sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 40.0)
+	var hp_sharp: float = sys.get_block_hp(marked.block_id)
+	_assert(is_equal_approx(hp_default, 80.0 - 40.0 * (1.0 - 0.75 * 0.7)),
+		"By default 30%% of a blast reaches its rim (hp=%.2f)" % hp_default)
+	_assert(is_equal_approx(hp_sharp, 80.0 - 40.0 * 0.25),
+		"edge_damage 0 fades a blast to nothing at its rim (hp=%.2f)" % hp_sharp)
+
+	root.free()
+
+
+func _test_dynamic_chunk_blast_kick() -> void:
+	_section("BlockDynamicChunk — a blast shoves a loose piece by its mass")
+
+	var com := Vector3(3.0, 1.0, 0.0)
+	var cfg := {"blast_origin": Vector3.ZERO, "blast_force": 15.0, "blast_reach": 12.0}
+	_assert(BlockDynamicChunk.blast_kick(com, 2.0, {}) == Vector3.ZERO, "No force, no shove")
+	_assert(BlockDynamicChunk.blast_kick(com, 2.0, {"blast_force": 15.0}) == Vector3.ZERO, "No origin, no shove")
+	var light: Vector3 = BlockDynamicChunk.blast_kick(com, 2.0, cfg)
+	var heavy: Vector3 = BlockDynamicChunk.blast_kick(com, 30.0, cfg)
+	_assert(light.x > 0.0 and light.y > 0.0, "The shove is away from the blast and a little up")
+	_assert(is_equal_approx(light.length() / heavy.length(), 15.0),
+		"A piece fifteen times as heavy is shoved a fifteenth as fast (%.2f against %.2f m/s)" % [light.length(), heavy.length()])
+	_assert(BlockDynamicChunk.blast_kick(com, 0.01, cfg).length() <= BlockDynamicChunk.MAX_BLAST_KICK + 0.001,
+		"However light the piece, the shove is capped")
+	_assert(BlockDynamicChunk.blast_kick(Vector3(20.0, 0.0, 0.0), 2.0, cfg) == Vector3.ZERO, "Nothing past the blast's reach")
+	_assert(BlockDynamicChunk.blast_kick(Vector3(9.0, 1.0, 0.0), 2.0, cfg).length() < light.length(),
+		"The shove fades with distance")
+
+	var island := {
+		"blocks": [{"center": com, "size": Vector3(1.0, 0.2, 1.0), "color": Color(0.5, 0.4, 0.3), "material": "wood"}],
+		"center_of_mass": com,
+		"total_mass": 2.0,
+		"pivot_point": com + Vector3.DOWN,
+		"tip_axis": Vector3.RIGHT,
+	}
+	var plain: BlockDynamicChunk = BlockDynamicChunk.create_from_island(island)
+	var shoved: BlockDynamicChunk = BlockDynamicChunk.create_from_island(island, cfg)
+	_assert((shoved.linear_velocity - plain.linear_velocity).is_equal_approx(light),
+		"create_from_island adds the shove to the piece it builds")
+	plain.free()
+	shoved.free()
