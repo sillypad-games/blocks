@@ -26,6 +26,7 @@ func _ready() -> void:
 	_test_voxel_slicer_skips()
 	await _test_mesh_merger_tracking_hide_scorch_restore()
 	await _test_mesh_merger_chunked_tracking()
+	await _test_mesh_merger_tracking_is_opt_in()
 	await _test_mesh_merger_batch_edit()
 	_test_mesh_merger_two_span_block()
 	await _test_destruction_blast_hp_and_immunity()
@@ -287,8 +288,7 @@ func _test_mesh_merger_chunked_tracking() -> void:
 
 	await get_tree().process_frame
 
-	# Omit track_blocks arg to verify auto-enable on "destructible" tag
-	var draws := BlockMeshMerger.merge(asm, all_b)
+	var draws := BlockMeshMerger.merge(asm, all_b, true)
 	_assert(draws >= 2, "Chunked merge created >=2 merged draws across 50m span (got %d)" % draws)
 	var hid := BlockMeshMerger.hide_blocks(asm, [b1.block_id, b3.block_id])
 	_assert(hid == 2, "hide_blocks hid blocks across multiple spatial chunks (got %d)" % hid)
@@ -296,6 +296,64 @@ func _test_mesh_merger_chunked_tracking() -> void:
 	_assert(rest == 2, "restore_all restored blocks across multiple spatial chunks (got %d)" % rest)
 
 	asm.free()
+
+
+func _test_mesh_merger_tracking_is_opt_in() -> void:
+	_section("BlockMeshMerger — Tracking Is Opt-In (a tag alone changes nothing)")
+
+	# The same four touching boxes merged three ways. A world that merely CONTAINS a
+	# "destructible" / "explosive" block and never asked for tracking must come out
+	# exactly like one with no such tag: same culled faces, no destruct metadata.
+	var results: Dictionary = {}
+	for variant: String in ["plain", "tagged", "tracked"]:
+		var asm := Node3D.new()
+		asm.name = "OptIn_%s" % variant
+		add_child(asm)
+		var blocks: Array = []
+		for i in range(4):
+			var tags := PackedStringArray()
+			if variant != "plain":
+				tags = PackedStringArray(["destructible"] if i % 2 == 0 else ["explosive"])
+			var b := _make_box("optin_%s_%d" % [variant, i], Vector3(1, 1, 1),
+				Vector3(float(i), 0.5, 0.0), tags, "brick")
+			blocks.append(b)
+			BlockBuilder.build(b, asm)
+		await get_tree().process_frame
+		BlockMeshMerger.merge(asm, blocks, variant == "tracked")
+
+		var verts := 0
+		var metas := 0
+		var stack: Array = [asm]
+		while not stack.is_empty():
+			var n: Node = stack.pop_back()
+			for m in n.get_meta_list():
+				if String(m) == String(BlockMeshMerger.META_DESTRUCT_INDEX) \
+						or String(m) == String(BlockMeshMerger.META_DESTRUCT_BUFFERS):
+					metas += 1
+			if n is MeshInstance3D and (n as MeshInstance3D).visible and (n as MeshInstance3D).mesh != null:
+				var mesh: Mesh = (n as MeshInstance3D).mesh
+				for s in range(mesh.get_surface_count()):
+					verts += (mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+			stack.append_array(n.get_children())
+		results[variant] = {"verts": verts, "metas": metas,
+			"hid": BlockMeshMerger.hide_blocks(asm, [blocks[0].block_id])}
+		asm.free()
+
+	var plain: Dictionary = results["plain"]
+	var tagged: Dictionary = results["tagged"]
+	var tracked: Dictionary = results["tracked"]
+	_assert(int(tagged["metas"]) == 0,
+		"Untracked merge of tagged blocks carries no destruct metadata (got %d)" % int(tagged["metas"]))
+	_assert(int(tagged["verts"]) == int(plain["verts"]),
+		"Tagged-but-untracked merge has the same vertices as an untagged one (%d vs %d)"
+			% [int(tagged["verts"]), int(plain["verts"])])
+	_assert(int(tagged["hid"]) == 0, "hide_blocks on an untracked merge hides nothing (got %d)" % int(tagged["hid"]))
+	_assert(int(tracked["metas"]) >= 2,
+		"track_blocks = true attaches the index and the buffers (got %d metas)" % int(tracked["metas"]))
+	_assert(int(tracked["verts"]) > int(plain["verts"]),
+		"A tracked merge keeps the faces an untracked one culls (%d vs %d)"
+			% [int(tracked["verts"]), int(plain["verts"])])
+	_assert(int(tracked["hid"]) == 1, "hide_blocks on the tracked merge hides the block (got %d)" % int(tracked["hid"]))
 
 
 func _test_mesh_merger_batch_edit() -> void:

@@ -23,6 +23,7 @@ What the code does not say on its face:
 - **A later blast on a building supersedes that building's pending solve.** The async path therefore gives one combined cascade where the inline path gives two in a row. That difference is intended and tested (`_test_async_fracture_waves`).
 - **Sorting is by packed int64 key** (Y bucket, cantilever distance, node index) with the engine's `sort()`. Keep the key under 63 bits: `>>` sign-extends.
 - **The destruction system caches the world lookup** (`_world_mesh_indices`, `_shape_bodies`). It revalidates owners on every use and falls back to a tree walk when a body was freed; a NEW merged root needs `refresh_world_cache()`.
+- **Mesh tracking is opt-in: `BlockMeshMerger.merge(root, blocks, true)`, and nothing else.** A tracked merge keeps every internal face and a second copy of every surface's arrays in memory. A `"destructible"` or `"explosive"` tag must never turn it on by itself: a game merges its whole world through `merge(root, blocks)`, and one tagged prop would then change that world's geometry and memory (it did, to a shop in FrogMog's hub, before this rule). `_test_mesh_merger_tracking_is_opt_in` pins it.
 - **`BlockMeshMerger._apply_batch` is the one mesh-edit implementation.** It reads a surface's arrays into locals once per buffer. A packed array read out of a Dictionary per block copies the whole chunk per block; do not reintroduce that.
 
 ## Directory Layout

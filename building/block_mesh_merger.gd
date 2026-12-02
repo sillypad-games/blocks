@@ -86,18 +86,6 @@ static func unpack_tint(packed: float) -> Color:
 	return Color(float(r8) / 255.0, float(g8) / 255.0, float(b8) / 255.0, 1.0)
 
 
-static func _is_destructible_block(block) -> bool:
-	if block == null:
-		return false
-	if block.tags.has("indestructible"):
-		return false
-	return (
-		block.tags.has("destructible")
-		or block.tags.has("explosive")
-		or block.interaction == BlockCategories.INTERACT_DESTRUCTIBLE
-	)
-
-
 ## Converts RGBA8 stamp bytes (4 per vertex, a > 127 = stamped) — the form the
 ## block-skin generators build — to the packed float array a mesh carries.
 static func pack_tint_bytes(b: PackedByteArray) -> PackedFloat32Array:
@@ -160,9 +148,13 @@ const SEED_SIZE_REF := 4.0
 
 ## Merge same-material meshes under an assembly root node.
 ## blocks: Array of Block resources belonging to this assembly.
-## track_blocks: when true (or auto-enabled when any block is tagged "destructible"
-##   or "explosive"), disables internal face culling for tracked blocks and builds
+## track_blocks: when true, disables internal face culling for this merge and builds
 ##   META_DESTRUCT_INDEX + META_DESTRUCT_BUFFERS for fast runtime hide/scorch/restore.
+##   It is OPT-IN and nothing else turns it on: a "destructible" or "explosive" tag
+##   on a block does not. A world that merely contains such a block (a prop crate in
+##   a shop, say) must merge exactly as it would without the destruction module:
+##   same culled faces, no buffers kept in memory. The caller that owns a
+##   BlockDestructionSystem passes true for the roots it will blast.
 ## Small assemblies (extent <= MAX_MERGE_EXTENT) merge all blocks together.
 ## Large assemblies are split into CHUNK_SIZE spatial buckets and merged per-chunk,
 ## enabling terrain, perimeter, and forest ring assemblies to benefit from merging
@@ -172,15 +164,12 @@ static func merge(asm_root: Node3D, blocks: Array, track_blocks: bool = false) -
 	if blocks.is_empty():
 		return 0
 
-	var effective_track: bool = track_blocks
 	# Compute spatial extent
 	var min_x := INF
 	var max_x := -INF
 	var min_z := INF
 	var max_z := -INF
 	for block in blocks:
-		if not effective_track and _is_destructible_block(block):
-			effective_track = true
 		var p: Vector3 = block.get_meta("local_position", block.position)
 		min_x = minf(min_x, p.x)
 		max_x = maxf(max_x, p.x)
@@ -190,7 +179,7 @@ static func merge(asm_root: Node3D, blocks: Array, track_blocks: bool = false) -
 
 	if extent <= MAX_MERGE_EXTENT:
 		# Small assembly — merge all blocks into one group (existing behavior)
-		return _merge_group(asm_root, blocks, "", extent, effective_track)
+		return _merge_group(asm_root, blocks, "", extent, track_blocks)
 
 	# Large assembly — bucket blocks into spatial chunks and merge each independently
 	var chunks := _bucket_by_chunk(blocks, CHUNK_SIZE)
@@ -199,7 +188,7 @@ static func merge(asm_root: Node3D, blocks: Array, track_blocks: bool = false) -
 	for chunk_key: String in chunks:
 		var chunk_blocks: Array = chunks[chunk_key]
 		if chunk_blocks.size() >= MIN_MERGE_BLOCKS:
-			var m := _merge_group(asm_root, chunk_blocks, chunk_key, CHUNK_SIZE, effective_track)
+			var m := _merge_group(asm_root, chunk_blocks, chunk_key, CHUNK_SIZE, track_blocks)
 			if m > 0:
 				chunks_merged += 1
 				draws_merged += m
@@ -329,9 +318,10 @@ static func _merge_group(
 			# Walkable surfaces merge but must NEVER be a face-cull source or
 			# target — see the note above the WALKABLE branch in the collect loop.
 			"walkable": block.interaction == BlockCategories.INTERACT_WALKABLE,
-			# Tracked/destructible blocks keep all 6 faces so hiding one block
-			# never exposes hollow back-face holes on its neighbours.
-			"no_face_cull": track_blocks or _is_destructible_block(block),
+			# A tracked merge keeps all 6 faces of every block, so hiding one
+			# never exposes hollow back-face holes on its neighbours. Decided by
+			# the merge, never by a block's tags (see merge()).
+			"no_face_cull": track_blocks,
 			# GC-93 seed stamp — see the block comment at the top of this file.
 			"seed": _block_seed(block),
 			# GC-91 tint stamp — a=1 means "tinted"; packed into ARRAY_CUSTOM0

@@ -57,7 +57,9 @@ Tag any interactive or animated block in JSON (`"tags": ["no_merge", "no_collisi
 
 ```gdscript
 # Blocks that should break carry the "destructible" tag (and optional params.hp).
-# Merge with tracking so single blocks can be hidden inside a merged mesh.
+# Merge with tracking so single blocks can be hidden inside a merged mesh. Tracking
+# is opt-in: the third argument is the only thing that turns it on. A tag does not,
+# so a world that merely contains a "destructible" prop merges as it always did.
 BlockMeshMerger.merge(world_root, blocks, true)
 BlockCollisionMerger.merge(world_root, blocks)
 
