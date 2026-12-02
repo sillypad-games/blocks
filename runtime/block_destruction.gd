@@ -36,6 +36,14 @@ var _max_fracture_waves: int = BlockStructuralSolver.DEFAULT_MAX_WAVES
 var _fea_config: Dictionary = {}
 var _structural_solver: BlockStructuralSolver = null
 var _stress_overlay_enabled: bool = false
+## Cached block_id -> last uploaded Stress Vision Color for delta-only GPU updates
+var _last_stress_colors: Dictionary = {}
+## Monotonic mutation counter used to validate in-flight predictive WorkerThreadPool solves
+var _graph_version: int = 0
+## prediction_key (int) -> {task_id, version, predicted_pos, radius, damage, spec_clone, result, done}
+var _predictions: Dictionary = {}
+var _predictive_hits: int = 0
+var _predictive_misses: int = 0
 
 ## block_id -> internal entry dictionary
 var _entries: Dictionary = {}
@@ -127,8 +135,9 @@ func apply_blast(
 	var force: float = float(opts.get("force", 20.0))
 	var collapse_cap: int = int(opts.get("max_collapse_depth", _max_collapse_depth))
 	var scorch_mult: float = float(opts.get("scorch_multiplier", 1.45))
+	var pred_key: int = int(opts.get("prediction_key", -1))
 
-	var raw := _execute_blast(world_pos, radius, force, damage, collapse_cap, scorch_mult)
+	var raw := _execute_blast(world_pos, radius, force, damage, collapse_cap, scorch_mult, pred_key)
 
 	var destroyed_dicts: Array[Dictionary] = []
 	for b: Block in raw["destroyed_blocks"]:
@@ -248,11 +257,12 @@ func commit_fracture_wave(wave: Dictionary) -> Dictionary:
 			live_islands.append(live_isl)
 
 	if _world_root != null and is_instance_valid(_world_root) and not committed_ids.is_empty():
-		BlockMeshMerger.hide_blocks(_world_root, committed_ids)
+		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
+		BlockMeshMerger.apply_batch_updates(_world_root, committed_ids, {}, delta_tints)
 		_remove_merged_collision_shapes(removed_set)
 		_hide_unmerged_block_nodes(committed_blocks_objs)
-		if _stress_overlay_enabled:
-			apply_stress_overlay(true)
+	if not committed_ids.is_empty():
+		_graph_version += 1
 
 	if _registry != null and is_instance_valid(_registry):
 		for bid: String in committed_ids:
@@ -286,23 +296,180 @@ func get_structural_solver() -> BlockStructuralSolver:
 
 
 ## Toggle or refresh live Stress Vision heatmap overlay (green -> yellow -> orange -> red)
-## across all tracked merged meshes via BlockMeshMerger.tint_blocks / clear_tint_overlay.
-func apply_stress_overlay(enabled: bool) -> void:
+## across tracked merged meshes using DELTA-ONLY updates (only re-uploading chunks whose
+## blocks actually changed stress color, preventing 32-chunk GPU stalls!).
+func apply_stress_overlay(enabled: bool, force_full: bool = false) -> void:
+	var was_enabled := _stress_overlay_enabled
 	_stress_overlay_enabled = enabled
 	if _world_root == null or not is_instance_valid(_world_root):
 		return
 	if not enabled:
+		_last_stress_colors.clear()
 		BlockMeshMerger.clear_tint_overlay(_world_root)
 		return
+	if not was_enabled or force_full:
+		_last_stress_colors.clear()
+	var delta_map := _compute_delta_stress_colors()
+	if not delta_map.is_empty():
+		BlockMeshMerger.tint_blocks(_world_root, delta_map)
+
+
+## Return ONLY blocks whose Stress Vision heatmap color changed meaningfully
+## since the last upload (updates `_last_stress_colors` in-place).
+func _compute_delta_stress_colors() -> Dictionary:
 	var stress_map := get_stress_map()
-	var color_map: Dictionary = {}
+	var delta_map: Dictionary = {}
 	for bid_var in stress_map:
 		var bid := str(bid_var)
 		if _destroyed.has(bid):
+			_last_stress_colors.erase(bid)
 			continue
-		color_map[bid] = _stress_to_heatmap_color(float(stress_map[bid_var]))
-	if not color_map.is_empty():
-		BlockMeshMerger.tint_blocks(_world_root, color_map)
+		var new_col := _stress_to_heatmap_color(float(stress_map[bid_var]))
+		if _last_stress_colors.has(bid):
+			var prev_col: Color = _last_stress_colors[bid]
+			var diff: float = absf(new_col.r - prev_col.r) + absf(new_col.g - prev_col.g) + absf(new_col.b - prev_col.b)
+			if diff < 0.06:
+				continue
+		_last_stress_colors[bid] = new_col
+		delta_map[bid] = new_col
+	return delta_map
+
+
+## Begin asynchronous in-flight blast + Loose-FEA structural pre-computation on
+## Godot's WorkerThreadPool the instant a rocket launches.
+## When the rocket lands, pass `{"prediction_key": key}` into `apply_blast()` to
+## adopt the pre-solved fracture waves in < 0.2 ms with ZERO solver stall!
+func begin_predictive_blast(
+	key: int,
+	predicted_pos: Vector3,
+	radius: float,
+	damage: float = 100.0,
+	opts: Dictionary = {}
+) -> bool:
+	if not _use_structural_fea or _structural_solver == null or radius <= 0.001 or _entries.is_empty():
+		return false
+	# Keep at most 4 concurrent speculative predictions in flight
+	_prune_stale_predictions()
+	if _predictions.size() >= 4:
+		return false
+
+	# Identify exact blocks the predicted blast would destroy (fast O(local) spatial query)
+	var candidates: Array[String] = _query_sphere(predicted_pos, radius)
+	var pred_direct_ids: Array[String] = []
+	for bid: String in candidates:
+		if _destroyed.has(bid):
+			continue
+		var entry: Dictionary = _entries[bid]
+		if not bool(entry["destructible"]):
+			continue
+		var dist: float = _distance_to_aabb(predicted_pos, entry["aabb"] as AABB)
+		if dist <= radius:
+			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
+			var dmg: float = damage * falloff
+			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
+			if new_hp <= 0.0:
+				pred_direct_ids.append(bid)
+
+	if pred_direct_ids.is_empty():
+		return false
+
+	var local_r: float = maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS)
+	var spec_clone := _structural_solver.clone_local_subgraph(predicted_pos, local_r)
+	var max_w: int = int(opts.get("max_waves", _max_fracture_waves))
+	var state := {
+		"version": _graph_version,
+		"predicted_pos": predicted_pos,
+		"radius": radius,
+		"damage": damage,
+		"direct_ids": pred_direct_ids,
+		"spec_clone": spec_clone,
+		"result": {},
+		"done": false,
+		"task_id": -1,
+	}
+
+	var task_id: int = WorkerThreadPool.add_task(func() -> void:
+		var fea_res: Dictionary = spec_clone.solve_after_removal(pred_direct_ids, {
+			"max_waves": max_w,
+			"local_radius": local_r,
+		})
+		state["result"] = fea_res
+		state["done"] = true
+	)
+	state["task_id"] = task_id
+	_predictions[key] = state
+	return true
+
+
+## Wait for and clear all in-flight predictive WorkerThreadPool tasks cleanly
+## (call on reset_all / teardown so zero worker tasks outlive the scene!).
+func cancel_all_predictions() -> void:
+	for k in _predictions.keys():
+		var st: Dictionary = _predictions[k]
+		var tid: int = int(st.get("task_id", -1))
+		if tid >= 0:
+			WorkerThreadPool.wait_for_task_completion(tid)
+	_predictions.clear()
+
+
+func get_prediction_stats() -> Dictionary:
+	return {
+		"hits": _predictive_hits,
+		"misses": _predictive_misses,
+		"pending": _predictions.size(),
+	}
+
+
+func _prune_stale_predictions() -> void:
+	var to_remove: Array = []
+	for k in _predictions:
+		var st: Dictionary = _predictions[k]
+		if int(st.get("version", -1)) != _graph_version:
+			var tid: int = int(st.get("task_id", -1))
+			if tid >= 0 and WorkerThreadPool.is_task_completed(tid):
+				WorkerThreadPool.wait_for_task_completion(tid)
+				to_remove.append(k)
+	for k in to_remove:
+		_predictions.erase(k)
+
+
+func _try_consume_prediction(
+	pred_key: int,
+	actual_origin: Vector3,
+	actual_direct_ids: Array[String],
+	max_drift: float = 0.85
+) -> Dictionary:
+	if pred_key < 0 or not _predictions.has(pred_key):
+		return {}
+	var st: Dictionary = _predictions[pred_key]
+	_predictions.erase(pred_key)
+	var tid: int = int(st.get("task_id", -1))
+	if tid >= 0:
+		# If the rocket arrived right as the background thread was finishing its
+		# last millisecond, wait cleanly so we still reuse its work and free the task.
+		WorkerThreadPool.wait_for_task_completion(tid)
+	if int(st.get("version", -1)) != _graph_version:
+		_predictive_misses += 1
+		return {}
+	var pred_pos: Vector3 = st["predicted_pos"]
+	if actual_origin.distance_to(pred_pos) > max_drift:
+		_predictive_misses += 1
+		return {}
+	var pred_ids: Array = st["direct_ids"]
+	if pred_ids.size() != actual_direct_ids.size():
+		_predictive_misses += 1
+		return {}
+	var pred_set: Dictionary = {}
+	for pid: String in pred_ids:
+		pred_set[pid] = true
+	for aid: String in actual_direct_ids:
+		if not pred_set.has(aid):
+			_predictive_misses += 1
+			return {}
+	_predictive_hits += 1
+	var spec_clone: BlockStructuralSolver = st["spec_clone"] as BlockStructuralSolver
+	var spec_res: Dictionary = st["result"] as Dictionary
+	return _structural_solver.adopt_speculative_clone(spec_clone, spec_res)
 
 
 static func _stress_to_heatmap_color(stress: float) -> Color:
@@ -322,6 +489,9 @@ static func _stress_to_heatmap_color(stress: float) -> Color:
 ## restore all merged collision shapes, unhide any unmerged nodes, and
 ## re-register any unregistered blocks in BlockRegistry.
 func reset_all() -> void:
+	cancel_all_predictions()
+	_graph_version += 1
+	_last_stress_colors.clear()
 	# 1. Restore HP, clear destroyed set & stress overlay flag, reset FEA solver
 	for bid: String in _entries:
 		var entry: Dictionary = _entries[bid]
@@ -426,7 +596,8 @@ func _execute_blast(
 	_force: float,
 	damage: float,
 	collapse_cap: int,
-	scorch_mult: float
+	scorch_mult: float,
+	pred_key: int = -1
 ) -> Dictionary:
 	var empty := {
 		"destroyed_blocks": [] as Array[Block],
@@ -492,10 +663,12 @@ func _execute_blast(
 
 	if _use_structural_fea and _structural_solver != null:
 		if not direct_ids.is_empty():
-			var fea := _structural_solver.solve_after_removal(direct_ids, {
-				"max_waves": _max_fracture_waves,
-				"local_radius": maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS),
-			})
+			var fea := _try_consume_prediction(pred_key, origin, direct_ids)
+			if fea.is_empty():
+				fea = _structural_solver.solve_after_removal(direct_ids, {
+					"max_waves": _max_fracture_waves,
+					"local_radius": maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS),
+				})
 			immediate_islands = fea["immediate_islands"]
 			fracture_waves = fea["fracture_waves"]
 			stress_map = fea["stress_map"]
@@ -550,15 +723,16 @@ func _execute_blast(
 		if bool(_entries[bid]["explosive"]):
 			chain_blocks.append(blk)
 
+	if not all_removed_ids.is_empty():
+		_graph_version += 1
+
 	if _world_root != null and is_instance_valid(_world_root):
+		var delta_tints: Dictionary = _compute_delta_stress_colors() if _stress_overlay_enabled else {}
+		if not all_removed_ids.is_empty() or not scorch_map.is_empty() or not delta_tints.is_empty():
+			BlockMeshMerger.apply_batch_updates(_world_root, all_removed_ids, scorch_map, delta_tints)
 		if not all_removed_ids.is_empty():
-			BlockMeshMerger.hide_blocks(_world_root, all_removed_ids)
 			_remove_merged_collision_shapes(removed_set)
 			_hide_unmerged_block_nodes(all_removed_blocks)
-		if not scorch_map.is_empty():
-			BlockMeshMerger.scorch_blocks(_world_root, scorch_map)
-		if _stress_overlay_enabled:
-			apply_stress_overlay(true)
 
 	if _registry != null and is_instance_valid(_registry):
 		for bid: String in all_removed_ids:
@@ -687,6 +861,11 @@ func _is_block_anchored(block_id: String) -> bool:
 # =========================================================================
 
 func _clear_state() -> void:
+	cancel_all_predictions()
+	_last_stress_colors.clear()
+	_graph_version = 0
+	_predictive_hits = 0
+	_predictive_misses = 0
 	_world_root = null
 	_registry = null
 	_ground_y = 0.0

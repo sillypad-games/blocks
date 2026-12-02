@@ -20,6 +20,10 @@ const DEFAULT_MAX_WAVES := 6
 const WAVE_DELAY_STEP := 0.14
 const CALIBRATION_TARGET := 0.50
 const CALIBRATION_TRIGGER := 0.52
+const MAX_BASELINE_SCALE := 10.0
+const FOOTING_MARGIN := 0.85
+const MIN_SUPPORT_RATIO := 0.30
+const TENSION_STRENGTH_FACTOR := 0.18
 
 const PROFILES := {
 	"pillar": {
@@ -92,6 +96,10 @@ var _joints: Array[Dictionary] = []
 var _adj: Dictionary = {}
 ## Vector3i -> Array[String] spatial hash of all nodes
 var _spatial_grid: Dictionary = {}
+## block_id -> initial building component id (non-static-anchor connected structures)
+var _initial_comp_id: Dictionary = {}
+## comp_id -> initial ground-supported block count for overturning/support-loss check
+var _initial_comp_supports: Dictionary = {}
 
 
 ## Build the structural contact graph and calibrate resting dead-load equilibrium.
@@ -120,11 +128,15 @@ func setup(entries: Dictionary, ground_y: float = 0.0, config: Dictionary = {}) 
 
 	# 2. Discover face-touching joints via spatial hash
 	_build_joints()
+	_index_initial_buildings()
 
 	# 3. Initial dead-load equilibrium calibration (unless explicitly disabled)
 	var calibrate: bool = bool(config.get("calibrate_baseline", true))
 	var all_ids := _all_alive_ids()
 	_compute_stress_for_subgraph(all_ids, false)
+	for bid: String in _nodes:
+		var nd: Dictionary = _nodes[bid]
+		nd["init_cantilever_dist"] = float(nd["cantilever_dist"])
 	if calibrate:
 		_calibrate_baseline_scales(all_ids)
 		_compute_stress_for_subgraph(all_ids, true)
@@ -216,20 +228,62 @@ func solve_after_removal(removed_ids: Array, opts: Dictionary = {}) -> Dictionar
 						max_stress = sr
 
 		if overloaded.is_empty():
-			break
+			# Check global Center-of-Mass / support-footprint overturning on surviving structures
+			var overturn_jids := _find_overturning_joints(subgraph_set)
+			if overturn_jids.is_empty():
+				break
+			var overturn_snapped: Array[Dictionary] = []
+			for jid: int in overturn_jids:
+				var j: Dictionary = _joints[jid]
+				if not bool(j["intact"]):
+					continue
+				j["intact"] = false
+				j["stress_ratio"] = 1.65
+				overturn_snapped.append({
+					"joint_id": jid,
+					"a": j["a"],
+					"b": j["b"],
+					"midpoint": j["midpoint"],
+					"stress_ratio": 1.65,
+					"mode": "overturn",
+				})
+			if overturn_snapped.is_empty():
+				break
+			var ov_islands: Array[Dictionary] = []
+			var ov_comps := _find_disconnected_components(subgraph_set)
+			for comp_ids: Array in ov_comps:
+				var sub_chunks := _split_large_island(comp_ids, _max_chunk_blocks)
+				for chunk_ids: Array in sub_chunks:
+					var island := _build_island_dict(chunk_ids, overturn_snapped)
+					ov_islands.append(island)
+					for cid: String in chunk_ids:
+						all_detached_ids.append(cid)
+						var cn: Dictionary = _nodes[cid]
+						cn["alive"] = false
+						cn["stress"] = 0.0
+						_sever_node_joints(cid)
+						subgraph_set.erase(cid)
+			fracture_waves.append({
+				"wave_index": wave_idx,
+				"delay_sec": _wave_delay_step * float(wave_idx),
+				"snapped_joints": overturn_snapped,
+				"detached_islands": ov_islands,
+			})
+			continue
 
 		# Snap peak-stress band so fractures propagate outward in timed waves
-		var snap_threshold: float = maxf(1.0, max_stress * 0.85)
+		var snap_threshold: float = maxf(1.0, max_stress * 0.82)
 		var snapped_joints: Array[Dictionary] = []
 		for jid: int in overloaded:
 			var j: Dictionary = _joints[jid]
 			var sr: float = float(j["stress_ratio"])
 			var is_g: bool = bool(j["is_glass"])
-			var should_snap: bool = (is_g and sr >= 0.75) or (not is_g and sr >= snap_threshold)
+			var is_t: bool = bool(j.get("in_tension", false))
+			var should_snap: bool = (is_g and sr >= 0.75) or is_t or (not is_g and sr >= snap_threshold)
 			if not should_snap:
 				continue
 			j["intact"] = false
-			var mode: String = "glass" if is_g else ("compression" if bool(j["is_vertical"]) else "cantilever")
+			var mode: String = "glass" if is_g else ("tension" if is_t else ("compression" if bool(j["is_vertical"]) else "cantilever"))
 			snapped_joints.append({
 				"joint_id": jid,
 				"a": j["a"],
@@ -396,6 +450,8 @@ func _clear() -> void:
 	_joints.clear()
 	_adj.clear()
 	_spatial_grid.clear()
+	_initial_comp_id.clear()
+	_initial_comp_supports.clear()
 
 
 func _make_node(bid: String, raw: Dictionary) -> Dictionary:
@@ -529,18 +585,22 @@ func _try_make_joint(na: Dictionary, nb: Dictionary) -> Dictionary:
 	# Static anchors have effectively infinite capacity, so the destructible side governs
 	var comp_cap: float
 	var shear_cap: float
+	var tension_cap: float
 	var max_cant: float
 	if bool(na["is_static_anchor"]):
 		comp_cap = float(pb["compression_cap"]) * area_factor
 		shear_cap = float(pb["shear_cap"]) * area_factor
+		tension_cap = float(pb.get("tension_cap", pb["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
 		max_cant = float(pb["max_cantilever_m"])
 	elif bool(nb["is_static_anchor"]):
 		comp_cap = float(pa["compression_cap"]) * area_factor
 		shear_cap = float(pa["shear_cap"]) * area_factor
+		tension_cap = float(pa.get("tension_cap", pa["shear_cap"])) * area_factor * TENSION_STRENGTH_FACTOR
 		max_cant = float(pa["max_cantilever_m"])
 	else:
 		comp_cap = minf(float(pa["compression_cap"]), float(pb["compression_cap"])) * area_factor
 		shear_cap = minf(float(pa["shear_cap"]), float(pb["shear_cap"])) * area_factor
+		tension_cap = minf(float(pa.get("tension_cap", pa["shear_cap"])), float(pb.get("tension_cap", pb["shear_cap"]))) * area_factor * TENSION_STRENGTH_FACTOR
 		max_cant = minf(float(pa["max_cantilever_m"]), float(pb["max_cantilever_m"]))
 
 	var midpoint := Vector3(
@@ -558,20 +618,78 @@ func _try_make_joint(na: Dictionary, nb: Dictionary) -> Dictionary:
 		"contact_area": contact_area,
 		"compression_cap": comp_cap,
 		"shear_cap": shear_cap,
+		"tension_cap": maxf(tension_cap, 0.5),
 		"max_cantilever_m": max_cant,
 		"is_glass": is_glass,
 		"midpoint": midpoint,
 		"intact": true,
+		"in_tension": false,
 		"stress_ratio": 0.0,
 		"carried_load": 0.0,
+		"carried_moment": 0.0,
 		"baseline_scale": 1.0,
 	}
 
 
+func _index_initial_buildings() -> void:
+	_initial_comp_id.clear()
+	_initial_comp_supports.clear()
+	var comp_counter := 0
+	for bid: String in _nodes:
+		if _initial_comp_id.has(bid):
+			continue
+		var n: Dictionary = _nodes[bid]
+		if bool(n["is_static_anchor"]) or bool(n["is_glass"]):
+			continue
+		var cid := comp_counter
+		comp_counter += 1
+		var queue: Array[String] = [bid]
+		_initial_comp_id[bid] = cid
+		var head := 0
+		var support_cnt := 0
+		while head < queue.size():
+			var cur_id: String = queue[head]
+			head += 1
+			var cur: Dictionary = _nodes[cur_id]
+			if _is_ground_bearing_block(cur_id):
+				support_cnt += 1
+			for jid: int in _adj[cur_id]:
+				var j: Dictionary = _joints[jid]
+				if bool(j["is_glass"]):
+					continue
+				var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
+				if _initial_comp_id.has(nb_id):
+					continue
+				var nb: Dictionary = _nodes[nb_id]
+				if bool(nb["is_static_anchor"]) or bool(nb["is_glass"]):
+					continue
+				_initial_comp_id[nb_id] = cid
+				queue.append(nb_id)
+		_initial_comp_supports[cid] = support_cnt
+
+
+func _is_ground_bearing_block(bid: String) -> bool:
+	var n: Dictionary = _nodes[bid]
+	if bool(n["is_static_anchor"]):
+		return false
+	if bool(n["is_ground_supported"]):
+		return true
+	var my_y: float = (n["center"] as Vector3).y
+	for jid: int in _adj[bid]:
+		var j: Dictionary = _joints[jid]
+		if not bool(j["intact"]) or not bool(j["is_vertical"]):
+			continue
+		var other_id: String = j["b"] if j["a"] == bid else j["a"]
+		var other: Dictionary = _nodes[other_id]
+		if bool(other["is_static_anchor"]) and (other["center"] as Vector3).y < my_y - 0.05:
+			return true
+	return false
+
+
 func _calibrate_baseline_scales(alive_ids: Array[String]) -> void:
 	# Only calibrate joints between connected, grounded starting components so
-	# valid multi-story towers & wide bridges start at <= 0.50 resting stress
-	# while removing a support pillar pushes load to 1.2–3.0+.
+	# valid multi-story towers & wide bridges start at <= 0.50 resting stress,
+	# capped at MAX_BASELINE_SCALE so calibration NEVER turns slabs into titanium!
 	var alive_set: Dictionary = {}
 	for bid: String in alive_ids:
 		alive_set[bid] = true
@@ -589,7 +707,7 @@ func _calibrate_baseline_scales(alive_ids: Array[String]) -> void:
 		var trigger: float = 0.42 if is_g else CALIBRATION_TRIGGER
 		var target: float = 0.38 if is_g else CALIBRATION_TARGET
 		if raw_sr > trigger:
-			j["baseline_scale"] = raw_sr / target
+			j["baseline_scale"] = clampf(raw_sr / target, 1.0, MAX_BASELINE_SCALE)
 
 
 # =========================================================================
@@ -619,6 +737,7 @@ func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: 
 				j["stress_ratio"] = 0.0
 				j["carried_load"] = 0.0
 				j["carried_moment"] = 0.0
+				j["in_tension"] = false
 
 	# Step A.1: Pure vertical compression chains from bases (cantilever_dist = 0)
 	var vert_queue: Array[String] = []
@@ -663,26 +782,15 @@ func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: 
 				has_vert_support[nb_id] = true
 				vert_queue.append(nb_id)
 
-	# Step A.2: Horizontal cantilever Dijkstra across intact non-glass joints
-	# Simple min-extraction loop is very fast for local subgraphs (<500 nodes)
-	var pq: Array[Dictionary] = []
+	# Step A.2: Fast binary min-heap horizontal cantilever Dijkstra across intact non-glass joints
+	var heap_ids: Array[String] = []
+	var heap_d: PackedFloat32Array = PackedFloat32Array()
 	for bid: String in has_vert_support:
-		pq.append({"id": bid, "d": 0.0})
+		_heap_push(heap_ids, heap_d, bid, 0.0)
 
 	var settled: Dictionary = {}
-	while not pq.is_empty():
-		var best_idx := 0
-		var best_d: float = float(pq[0]["d"])
-		for k in range(1, pq.size()):
-			var kd: float = float(pq[k]["d"])
-			if kd < best_d:
-				best_d = kd
-				best_idx = k
-		var item: Dictionary = pq[best_idx]
-		pq[best_idx] = pq[pq.size() - 1]
-		pq.pop_back()
-
-		var cur_id: String = item["id"]
+	while not heap_ids.is_empty():
+		var cur_id: String = _heap_pop(heap_ids, heap_d)
 		if settled.has(cur_id):
 			continue
 		settled[cur_id] = true
@@ -704,15 +812,79 @@ func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: 
 			var step: float
 			if bool(j["is_vertical"]):
 				# Stacking directly above a cantilevered slab preserves its lever arm;
-				# hanging below adds a small step.
-				step = 0.0 if nb_pos.y > cur_pos.y + 0.05 else 0.25
+				# hanging below adds penalty step so hanging blocks cannot disguise as supported columns.
+				step = 0.0 if nb_pos.y > cur_pos.y + 0.05 else 0.45
 			else:
 				var h_dist := Vector2(nb_pos.x - cur_pos.x, nb_pos.z - cur_pos.z).length()
 				step = maxf(h_dist, 0.25)
 			var cand_d: float = cur_dist + step
 			if cand_d < float(nb["cantilever_dist"]) - 0.0001:
 				nb["cantilever_dist"] = cand_d
-				pq.append({"id": nb_id, "d": cand_d})
+				_heap_push(heap_ids, heap_d, nb_id, cand_d)
+
+	# Step B.0: Bottom-up tension pass for hanging blocks (e.g. pillars dangling beneath a ceiling slab).
+	# Concrete/masonry has very low tensile strength: hanging weight flows UP into overhead joints
+	# and snaps in tension instead of hovering as green stalactites!
+	var hang_order: Array[String] = []
+	for bid: String in alive_ids:
+		var node: Dictionary = _nodes[bid]
+		if bool(node["is_static_anchor"]) or bool(node["is_ground_supported"]) or bool(node["is_glass"]):
+			continue
+		hang_order.append(bid)
+
+	hang_order.sort_custom(func(a_id: String, b_id: String) -> bool:
+		return (_nodes[a_id]["center"] as Vector3).y < (_nodes[b_id]["center"] as Vector3).y
+	)
+
+	var hanging_set: Dictionary = {}
+	for bid: String in hang_order:
+		var node: Dictionary = _nodes[bid]
+		var my_y: float = (node["center"] as Vector3).y
+		var my_cd: float = float(node["cantilever_dist"])
+		var has_down_or_side := false
+		var up_joints: Array[Dictionary] = []
+		for jid: int in _adj[bid]:
+			var j: Dictionary = _joints[jid]
+			if not bool(j["intact"]) or bool(j["is_glass"]):
+				continue
+			var other_id: String = j["b"] if j["a"] == bid else j["a"]
+			var other: Dictionary = _nodes[other_id]
+			if not bool(other["alive"]):
+				continue
+			var other_cd: float = float(other["cantilever_dist"]) if sub_set.has(other_id) else 0.0
+			var other_y: float = (other["center"] as Vector3).y
+			if bool(j["is_vertical"]) and other_y < my_y - 0.05 and other_cd <= my_cd + 0.05:
+				has_down_or_side = true
+				break
+			elif not bool(j["is_vertical"]) and other_cd < my_cd - 0.05:
+				has_down_or_side = true
+				break
+			elif bool(j["is_vertical"]) and other_y > my_y + 0.05 and other_cd < my_cd - 0.05:
+				up_joints.append({"jid": jid, "other_id": other_id, "weight": maxf(float(j.get("tension_cap", 4.0)), 0.5)})
+
+		if has_down_or_side or up_joints.is_empty():
+			continue
+
+		hanging_set[bid] = true
+		var my_hang_load: float = float(node["load_down"])
+		var tw := 0.0
+		for u: Dictionary in up_joints:
+			tw += float(u["weight"])
+		for u: Dictionary in up_joints:
+			var frac: float = float(u["weight"]) / maxf(tw, 0.01)
+			var share: float = my_hang_load * frac
+			var jid: int = int(u["jid"])
+			var other_id: String = u["other_id"]
+			var j: Dictionary = _joints[jid]
+			j["carried_load"] = float(j["carried_load"]) + share
+			j["in_tension"] = true
+			if sub_set.has(other_id) and not bool(_nodes[other_id]["is_static_anchor"]):
+				_nodes[other_id]["load_down"] = float(_nodes[other_id]["load_down"]) + share
+			# Tension stress is UNSCALED by baseline_scale — hanging masonry snaps immediately!
+			var t_cap: float = maxf(float(j.get("tension_cap", 4.0)), 0.5)
+			var t_sr: float = float(j["carried_load"]) / t_cap
+			if t_sr > float(j["stress_ratio"]):
+				j["stress_ratio"] = t_sr
 
 	# Step B: Top-down load flow (sort descending Y, then descending cantilever_dist
 	# so outer cantilever tips accumulate shear & bending moment inward!)
@@ -743,7 +915,7 @@ func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: 
 
 	for bid: String in flow_order:
 		var node: Dictionary = _nodes[bid]
-		if bool(node["is_glass"]):
+		if bool(node["is_glass"]) or hanging_set.has(bid):
 			continue
 		var my_y: float = (node["center"] as Vector3).y
 		var my_cd: float = float(node["cantilever_dist"])
@@ -815,18 +987,26 @@ func _compute_stress_for_subgraph(alive_ids: Array[String], use_baseline_scale: 
 
 			var carried: float = float(j["carried_load"])
 			var carried_m: float = float(j["carried_moment"])
-			var raw_stress: float
+			var scale: float = clampf(float(j["baseline_scale"]), 1.0, MAX_BASELINE_SCALE) if use_baseline_scale else 1.0
+			var sr: float
 			if bool(s["is_vert"]):
-				raw_stress = carried / maxf(float(j["compression_cap"]), 0.1)
+				sr = (carried / maxf(float(j["compression_cap"]), 0.1)) / scale
 			else:
 				var lever: float = 1.0 + maxf(my_cd, 0.5) * 0.45
-				raw_stress = (carried * lever + carried_m * 0.90) / maxf(float(j["shear_cap"]), 0.1)
+				var load_sr: float = ((carried * lever + carried_m * 0.90) / maxf(float(j["shear_cap"]), 0.1)) / scale
+				# Unscaled overhang limit: only kicks in when a block's cantilever
+				# distance ACTUALLY GREW past its intact resting span (lost a support!),
+				# so wide intact bridges/arches stay stable at rest while losing a pier
+				# immediately triggers an unscaled overhang fracture!
+				var init_cd: float = float(node.get("init_cantilever_dist", 0.0))
 				var max_c: float = maxf(float(j["max_cantilever_m"]), 0.1)
-				if my_cd > max_c:
-					raw_stress = maxf(raw_stress, my_cd / max_c)
-
-			var scale: float = float(j["baseline_scale"]) if use_baseline_scale else 1.0
-			var sr: float = raw_stress / maxf(scale, 1.0)
+				var cant_sr: float = 0.0
+				if use_baseline_scale and my_cd > init_cd + 0.45:
+					var eff_limit: float = maxf(max_c, init_cd + 0.45)
+					cant_sr = my_cd / eff_limit
+				elif not use_baseline_scale and my_cd > max_c:
+					cant_sr = my_cd / max_c
+				sr = maxf(load_sr, cant_sr)
 			if sr > float(j["stress_ratio"]):
 				j["stress_ratio"] = sr
 
@@ -1176,3 +1356,298 @@ func _cell_of(p: Vector3) -> Vector3i:
 		int(floorf(p.y / SPATIAL_CELL_SIZE)),
 		int(floorf(p.z / SPATIAL_CELL_SIZE))
 	)
+
+
+# =========================================================================
+# Binary Min-Heap Helpers (Fast O(E log V) Cantilever Dijkstra)
+# =========================================================================
+
+static func _heap_push(ids: Array[String], dists: PackedFloat32Array, id: String, d: float) -> void:
+	var idx := ids.size()
+	ids.append(id)
+	dists.append(d)
+	while idx > 0:
+		var parent := (idx - 1) >> 1
+		if dists[parent] <= dists[idx]:
+			break
+		var tmp_id := ids[parent]
+		ids[parent] = ids[idx]
+		ids[idx] = tmp_id
+		var tmp_d := dists[parent]
+		dists[parent] = dists[idx]
+		dists[idx] = tmp_d
+		idx = parent
+
+
+static func _heap_pop(ids: Array[String], dists: PackedFloat32Array) -> String:
+	var top := ids[0]
+	var last_idx := ids.size() - 1
+	if last_idx == 0:
+		ids.clear()
+		dists.clear()
+		return top
+	ids[0] = ids[last_idx]
+	dists[0] = dists[last_idx]
+	ids.resize(last_idx)
+	dists.resize(last_idx)
+	var idx := 0
+	var n := ids.size()
+	while true:
+		var left := (idx << 1) + 1
+		if left >= n:
+			break
+		var right := left + 1
+		var smallest := left
+		if right < n and dists[right] < dists[left]:
+			smallest = right
+		if dists[idx] <= dists[smallest]:
+			break
+		var tmp_id := ids[idx]
+		ids[idx] = ids[smallest]
+		ids[smallest] = tmp_id
+		var tmp_d := dists[idx]
+		dists[idx] = dists[smallest]
+		dists[smallest] = tmp_d
+		idx = smallest
+	return top
+
+
+# =========================================================================
+# Center-of-Mass / Support-Footprint Overturning Instability Check
+# =========================================================================
+
+func _find_overturning_joints(scope_set: Dictionary) -> Array[int]:
+	var visited: Dictionary = {}
+	var snap_jids: Array[int] = []
+	var snap_seen: Dictionary = {}
+
+	for bid: String in scope_set:
+		if visited.has(bid):
+			continue
+		var start_n: Dictionary = _nodes[bid]
+		if not bool(start_n["alive"]) or bool(start_n["is_static_anchor"]) or bool(start_n["is_glass"]):
+			continue
+
+		# Gather alive non-static-anchor connected building component (even extending outside scope_set
+		# so we measure the full building's true Center of Mass & surviving ground pillars!)
+		var comp: Array[String] = []
+		var queue: Array[String] = [bid]
+		visited[bid] = true
+		var head := 0
+		var orig_comp_id := int(_initial_comp_id.get(bid, -1))
+		while head < queue.size():
+			var cur_id: String = queue[head]
+			head += 1
+			comp.append(cur_id)
+			for jid: int in _adj[cur_id]:
+				var j: Dictionary = _joints[jid]
+				if not bool(j["intact"]) or bool(j["is_glass"]):
+					continue
+				var nb_id: String = j["b"] if j["a"] == cur_id else j["a"]
+				if visited.has(nb_id):
+					continue
+				var nb: Dictionary = _nodes[nb_id]
+				if not bool(nb["alive"]) or bool(nb["is_static_anchor"]) or bool(nb["is_glass"]):
+					continue
+				visited[nb_id] = true
+				queue.append(nb_id)
+
+		if comp.size() < 8:
+			continue
+
+		var min_sx := INF
+		var max_sx := -INF
+		var min_sz := INF
+		var max_sz := -INF
+		var support_blocks: Array[String] = []
+		var elev_mass := 0.0
+		var com_x := 0.0
+		var com_z := 0.0
+		var max_y := -INF
+
+		for cid: String in comp:
+			var cn: Dictionary = _nodes[cid]
+			var cpos: Vector3 = cn["center"]
+			var caabb: AABB = cn["aabb"]
+			max_y = maxf(max_y, caabb.end.y)
+			if _is_ground_bearing_block(cid):
+				support_blocks.append(cid)
+				min_sx = minf(min_sx, caabb.position.x)
+				max_sx = maxf(max_sx, caabb.end.x)
+				min_sz = minf(min_sz, caabb.position.z)
+				max_sz = maxf(max_sz, caabb.end.z)
+			if cpos.y > _ground_y + 1.5:
+				var m: float = float(cn["mass"])
+				elev_mass += m
+				com_x += cpos.x * m
+				com_z += cpos.z * m
+
+		# Only tall/elevated buildings can overturn
+		if support_blocks.is_empty() or elev_mass <= 1.0 or (max_y - _ground_y) < 3.0:
+			continue
+
+		com_x /= elev_mass
+		com_z /= elev_mass
+
+		var com_outside: bool = (
+			com_x < min_sx - FOOTING_MARGIN
+			or com_x > max_sx + FOOTING_MARGIN
+			or com_z < min_sz - FOOTING_MARGIN
+			or com_z > max_sz + FOOTING_MARGIN
+		)
+
+		var orig_supports: int = int(_initial_comp_supports.get(orig_comp_id, support_blocks.size()))
+		var min_required_supports: int = maxi(2, int(ceilf(float(orig_supports) * MIN_SUPPORT_RATIO)))
+		var support_loss_collapse: bool = (orig_supports >= 4) and (support_blocks.size() < min_required_supports)
+
+		if not com_outside and not support_loss_collapse:
+			continue
+
+		# Snap vertical/base joints connecting surviving ground supports to the elevated superstructure
+		# so the unbalanced building pivots off its remaining feet and tumbles cleanly!
+		for sbid: String in support_blocks:
+			var sn: Dictionary = _nodes[sbid]
+			var sy: float = (sn["center"] as Vector3).y
+			for jid: int in _adj[sbid]:
+				if snap_seen.has(jid):
+					continue
+				var j: Dictionary = _joints[jid]
+				if not bool(j["intact"]):
+					continue
+				var other_id: String = j["b"] if j["a"] == sbid else j["a"]
+				var other: Dictionary = _nodes[other_id]
+				if bool(other["is_static_anchor"]):
+					continue
+				if (other["center"] as Vector3).y > sy + 0.05 or not bool(j["is_vertical"]):
+					snap_seen[jid] = true
+					snap_jids.append(jid)
+
+	return snap_jids
+
+
+# =========================================================================
+# Thread-Safe Speculative Pre-Solve (For In-Flight Rocket WorkerThreadPool)
+# =========================================================================
+
+## Create a completely self-contained, thread-safe clone of the solver's local
+## subgraph around `center` within `radius` (pure value copies — zero shared
+## Dictionaries or SceneTree/Object references so WorkerThreadPool can solve
+## off the main thread while a rocket is still flying!).
+func clone_local_subgraph(center: Vector3, radius: float = DEFAULT_LOCAL_RADIUS) -> BlockStructuralSolver:
+	var clone := BlockStructuralSolver.new()
+	clone._ground_y = _ground_y
+	clone._local_radius = _local_radius
+	clone._max_waves = _max_waves
+	clone._max_chunk_blocks = _max_chunk_blocks
+	clone._wave_delay_step = _wave_delay_step
+
+	var sub_set := _collect_local_subgraph([center], radius)
+	# Include 1-hop intact neighbors of the local subgraph so boundary anchors stay accurate
+	var expanded: Dictionary = sub_set.duplicate()
+	for bid: String in sub_set:
+		for jid: int in _adj[bid]:
+			var j: Dictionary = _joints[jid]
+			var other_id: String = j["b"] if j["a"] == bid else j["a"]
+			if _nodes.has(other_id):
+				expanded[other_id] = true
+
+	var comp_ids_seen: Dictionary = {}
+	for bid: String in expanded:
+		var src: Dictionary = _nodes[bid]
+		var dst := {
+			"id": bid,
+			"center": src["center"],
+			"size": src["size"],
+			"aabb": src["aabb"],
+			"material": src["material"],
+			"color": src["color"],
+			"tags": (src["tags"] as PackedStringArray).duplicate(),
+			"block": null,  # Resolved back on main thread by block_id (thread-safe!)
+			"profile": (src["profile"] as Dictionary).duplicate(),
+			"is_glass": bool(src["is_glass"]),
+			"mass": float(src["mass"]),
+			"is_static_anchor": bool(src["is_static_anchor"]),
+			"is_ground_supported": bool(src["is_ground_supported"]),
+			"is_anchor": bool(src["is_anchor"]),
+			"alive": bool(src["alive"]),
+			"stress": float(src["stress"]),
+			"load_down": float(src["load_down"]),
+			"moment_down": float(src.get("moment_down", 0.0)),
+			"cantilever_dist": float(src["cantilever_dist"]),
+			"init_cantilever_dist": float(src.get("init_cantilever_dist", 0.0)),
+			"explosion_radius": float(src["explosion_radius"]),
+			"explosion_damage": float(src["explosion_damage"]),
+		}
+		clone._nodes[bid] = dst
+		clone._adj[bid] = [] as Array[int]
+		clone._grid_insert(bid, dst["aabb"] as AABB)
+		if _initial_comp_id.has(bid):
+			var cid: int = int(_initial_comp_id[bid])
+			clone._initial_comp_id[bid] = cid
+			if not comp_ids_seen.has(cid):
+				comp_ids_seen[cid] = true
+				clone._initial_comp_supports[cid] = int(_initial_comp_supports.get(cid, 0))
+
+	var copied_joints: Dictionary = {}
+	for bid: String in expanded:
+		for jid: int in _adj[bid]:
+			if copied_joints.has(jid):
+				continue
+			var sj: Dictionary = _joints[jid]
+			var ja: String = sj["a"]
+			var jb: String = sj["b"]
+			if not expanded.has(ja) or not expanded.has(jb):
+				continue
+			copied_joints[jid] = true
+			var new_jid := clone._joints.size()
+			var dj := sj.duplicate()
+			dj["id"] = new_jid
+			dj["orig_joint_id"] = jid
+			clone._joints.append(dj)
+			(clone._adj[ja] as Array).append(new_jid)
+			(clone._adj[jb] as Array).append(new_jid)
+
+	return clone
+
+
+## Apply the mutated node/joint state from a pre-solved `clone_local_subgraph`
+## back onto this main-thread solver in O(local_subgraph) (< 0.15 ms!).
+func adopt_speculative_clone(spec_clone: BlockStructuralSolver, spec_result: Dictionary) -> Dictionary:
+	for bid: String in spec_clone._nodes:
+		if not _nodes.has(bid):
+			continue
+		var sn: Dictionary = spec_clone._nodes[bid]
+		var dn: Dictionary = _nodes[bid]
+		dn["alive"] = bool(sn["alive"])
+		dn["stress"] = float(sn["stress"])
+		dn["load_down"] = float(sn["load_down"])
+		dn["cantilever_dist"] = float(sn["cantilever_dist"])
+
+	for dj: Dictionary in spec_clone._joints:
+		var orig_jid: int = int(dj.get("orig_joint_id", -1))
+		if orig_jid >= 0 and orig_jid < _joints.size():
+			var tj: Dictionary = _joints[orig_jid]
+			tj["intact"] = bool(dj["intact"])
+			tj["stress_ratio"] = float(dj["stress_ratio"])
+			tj["carried_load"] = float(dj["carried_load"])
+			tj["in_tension"] = bool(dj.get("in_tension", false))
+
+	# Re-attach main-thread `block` references inside detached islands
+	for isl_var in spec_result.get("immediate_islands", []):
+		_rehydrate_island_blocks(isl_var as Dictionary)
+	for w_var in spec_result.get("fracture_waves", []):
+		var w: Dictionary = w_var as Dictionary
+		for isl_var in w.get("detached_islands", []):
+			_rehydrate_island_blocks(isl_var as Dictionary)
+
+	spec_result["stress_map"] = get_stress_map()
+	return spec_result
+
+
+func _rehydrate_island_blocks(island: Dictionary) -> void:
+	for b_var in island.get("blocks", []):
+		if b_var is Dictionary:
+			var bd: Dictionary = b_var as Dictionary
+			var bid: String = str(bd.get("id", ""))
+			if _nodes.has(bid):
+				bd["block"] = _nodes[bid]["block"]

@@ -21,6 +21,7 @@ func _ready() -> void:
 	_test_bridge_multi_wave_cascade()
 	_test_dynamic_chunk_creation_and_shape_cap()
 	await _test_tint_blocks_and_stress_vision_overlay()
+	_test_hanging_tension_overturning_and_predictive_async()
 
 	print("")
 	print("=".repeat(60))
@@ -535,3 +536,75 @@ func _test_tint_blocks_and_stress_vision_overlay() -> void:
 	_assert(is_equal_approx(sv_off_t_a, orig_t_a), "apply_stress_overlay(false) restored clean original tints")
 
 	root.free()
+
+
+# =========================================================================
+# 5. Hanging Tension Snap, CoM Overturning, & Predictive Async WorkerThreadPool
+# =========================================================================
+
+func _test_hanging_tension_overturning_and_predictive_async() -> void:
+	_section("Hanging Tension, CoM Overturning & Async Predictive Blast")
+
+	# A. Hanging pillar under ceiling slab snaps in tension (never hovers green!)
+	var hang_entries := {
+		"p_left_bot": {"id": "p_left_bot", "center": Vector3(-2.5, 1.0, 0), "size": Vector3(1.2, 2.0, 1.2), "material": "stone", "tags": PackedStringArray(["destructible", "support"])},
+		"p_left_top": {"id": "p_left_top", "center": Vector3(-2.5, 3.0, 0), "size": Vector3(1.2, 2.0, 1.2), "material": "stone", "tags": PackedStringArray(["destructible", "support"])},
+		"p_right_bot": {"id": "p_right_bot", "center": Vector3(2.5, 1.0, 0), "size": Vector3(1.2, 2.0, 1.2), "material": "stone", "tags": PackedStringArray(["destructible", "support"])},
+		"p_right_mid": {"id": "p_right_mid", "center": Vector3(2.5, 2.5, 0), "size": Vector3(1.2, 1.0, 1.2), "material": "stone", "tags": PackedStringArray(["destructible", "support"])},
+		"p_right_top": {"id": "p_right_top", "center": Vector3(2.5, 3.5, 0), "size": Vector3(1.2, 1.0, 1.2), "material": "stone", "tags": PackedStringArray(["destructible", "support"])},
+		"beam_l": {"id": "beam_l", "center": Vector3(-1.5, 4.5, 0), "size": Vector3(3.2, 1.0, 1.2), "material": "concrete", "tags": PackedStringArray(["destructible"])},
+		"beam_r": {"id": "beam_r", "center": Vector3(1.5, 4.5, 0), "size": Vector3(3.2, 1.0, 1.2), "material": "concrete", "tags": PackedStringArray(["destructible"])},
+	}
+	var hsolver := BlockStructuralSolver.new()
+	hsolver.setup(hang_entries, 0.0)
+	_assert(bool(hsolver.validate_equilibrium()["stable"]), "Hanging test arch starts in equilibrium")
+	var hres := hsolver.solve_after_removal(["p_right_bot"])
+	var hdet: Array = hres["all_detached_ids"]
+	_assert("p_right_mid" in hdet and "p_right_top" in hdet,
+		"Hanging pillar segments snap in tension instead of floating from ceiling (detached=%s)" % str(hdet))
+
+	# B. Removing 3 of 4 pillars triggers CoM/support-loss overturning collapse!
+	var ot_entries: Dictionary = {}
+	var corners := [Vector2(-3.0, -3.0), Vector2(3.0, -3.0), Vector2(-3.0, 3.0), Vector2(3.0, 3.0)]
+	for ci in range(corners.size()):
+		var cp: Vector2 = corners[ci]
+		for sy in range(3):
+			var bid := "ot_p%d_%d" % [ci, sy]
+			ot_entries[bid] = {
+				"id": bid,
+				"center": Vector3(cp.x, 0.6 + float(sy) * 1.2, cp.y),
+				"size": Vector3(1.2, 1.2, 1.2),
+				"material": "stone",
+				"tags": PackedStringArray(["destructible", "support"]),
+			}
+	for ix in range(-2, 3):
+		for iz in range(-2, 3):
+			var bid := "ot_roof_%d_%d" % [ix + 2, iz + 2]
+			ot_entries[bid] = {
+				"id": bid,
+				"center": Vector3(float(ix) * 1.4, 4.1, float(iz) * 1.4),
+				"size": Vector3(1.4, 1.0, 1.4),
+				"material": "concrete",
+				"tags": PackedStringArray(["destructible"]),
+			}
+	var otsolver := BlockStructuralSolver.new()
+	otsolver.setup(ot_entries, 0.0)
+	_assert(bool(otsolver.validate_equilibrium()["stable"]), "4-pillar overturning tower starts stable")
+	var ot_res := otsolver.solve_after_removal(["ot_p1_0", "ot_p2_0", "ot_p3_0"])
+	var ot_det: Array = ot_res["all_detached_ids"]
+	_assert(ot_det.size() >= 20, "Removing 3 of 4 supports triggers full CoM overturning collapse (detached=%d)" % ot_det.size())
+
+	# C. Predictive async WorkerThreadPool blast matches synchronous result & records hit
+	var pblocks: Array[Block] = []
+	for k in ot_entries:
+		var e: Dictionary = ot_entries[k]
+		pblocks.append(_make_box(k, e["size"], e["center"], e["tags"], e["material"], {"hp": 40.0}))
+	var psys := BlockDestructionSystem.new()
+	psys.setup(null, pblocks, {"ground_y": 0.0, "use_structural_fea": true, "defer_fracture_waves": true})
+	var queued := psys.begin_predictive_blast(42, Vector3(-3.0, 0.6, -3.0), 2.0, 120.0)
+	_assert(queued, "begin_predictive_blast queued WorkerThreadPool task")
+	var pres := psys.apply_blast(Vector3(-3.0, 0.6, -3.0), 2.0, 120.0, {"prediction_key": 42})
+	var pstats := psys.get_prediction_stats()
+	_assert(int(pstats["hits"]) == 1, "apply_blast adopted pre-computed WorkerThreadPool result (hits=%d)" % int(pstats["hits"]))
+	_assert((pres["destroyed"] as Array).size() >= 1, "Predictive blast destroyed targeted pillar blocks")
+	psys.cancel_all_predictions()

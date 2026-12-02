@@ -1335,6 +1335,165 @@ static func tint_blocks(root: Node, block_colors: Dictionary) -> int:
 	return tinted_set.size()
 
 
+## Single-pass batched update for hide + scorch + tint overlay across tracked
+## merged meshes. Mutates each affected surface buffer in memory and commits
+## every dirty surface EXACTLY ONCE (eliminating redundant GPU surface rebuilds
+## when hiding crater blocks, scorching rim blocks, and updating Stress Vision
+## on the same blast or fracture wave).
+static func apply_batch_updates(
+	root: Node,
+	hide_ids: Array = [],
+	scorch_map: Dictionary = {},
+	tint_map: Dictionary = {}
+) -> int:
+	if root == null:
+		return 0
+	if hide_ids.is_empty() and scorch_map.is_empty() and tint_map.is_empty():
+		return 0
+
+	var indices := _collect_destruct_indices(root)
+	if indices.is_empty():
+		return 0
+
+	var dirty_surfaces: Dictionary = {}
+	var char_tint := Color(0.10, 0.08, 0.07, 1.0)
+
+	# 1. Hide destroyed/collapsed blocks
+	for bid_var in hide_ids:
+		var bid := str(bid_var)
+		if bid.is_empty():
+			continue
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			for rec: Dictionary in (index[bid] as Array):
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				var hidden_map: Dictionary = buf["hidden_blocks"]
+				if hidden_map.has(bid):
+					continue
+				hidden_map[bid] = true
+
+				var verts: PackedVector3Array = buf["vertices"]
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), verts.size())
+				for vi in range(v_start, v_end):
+					verts[vi] = Vector3.ZERO
+				buf["vertices"] = verts
+
+				var i_start: int = int(rec.get("i_start", -1))
+				var i_count: int = int(rec.get("i_count", 0))
+				if i_start >= 0 and i_count > 0:
+					var idxs: PackedInt32Array = buf["indices"]
+					if not idxs.is_empty():
+						var i_end: int = mini(i_start + i_count, idxs.size())
+						for ii in range(i_start, i_end):
+							idxs[ii] = 0
+						buf["indices"] = idxs
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	# 2. Scorch blast-rim survivors
+	for bid_var in scorch_map:
+		var bid := str(bid_var)
+		var req_amt: float = clampf(float(scorch_map[bid_var]), 0.0, 0.85)
+		if bid.is_empty() or req_amt <= 0.001:
+			continue
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			for rec: Dictionary in (index[bid] as Array):
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				if (buf["hidden_blocks"] as Dictionary).has(bid):
+					continue
+				var levels: Dictionary = buf["scorch_levels"]
+				var amt: float = maxf(float(levels.get(bid, 0.0)), req_amt)
+				levels[bid] = amt
+				if (buf.get("tint_overlay", {}) as Dictionary).has(bid) or tint_map.has(bid):
+					continue
+
+				var colors: PackedColorArray = buf["colors"]
+				var orig_colors: PackedColorArray = buf["orig_colors"]
+				var custom0: PackedFloat32Array = buf["custom0"]
+				var orig_custom0: PackedFloat32Array = buf["orig_custom0"]
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), colors.size())
+				for vi in range(v_start, v_end):
+					var oc: Color = orig_colors[vi]
+					colors[vi] = Color(lerpf(oc.r, 0.06, amt), lerpf(oc.g, 0.05, amt), lerpf(oc.b, 0.04, amt), oc.a)
+					if vi < custom0.size() and vi < orig_custom0.size():
+						var base_t: Color = unpack_tint(orig_custom0[vi])
+						custom0[vi] = pack_tint(base_t.lerp(char_tint, amt))
+				buf["colors"] = colors
+				buf["custom0"] = custom0
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	# 3. Delta Stress Vision tint overlay
+	for bid_var in tint_map:
+		var bid := str(bid_var)
+		var col_val = tint_map[bid_var]
+		if bid.is_empty() or not (col_val is Color):
+			continue
+		var tint_col: Color = col_val as Color
+		var packed: float = pack_tint(tint_col)
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			for rec: Dictionary in (index[bid] as Array):
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				if (buf["hidden_blocks"] as Dictionary).has(bid):
+					continue
+				var overlay_map: Dictionary = buf.get("tint_overlay", {})
+				overlay_map[bid] = tint_col
+				buf["tint_overlay"] = overlay_map
+
+				var colors: PackedColorArray = buf["colors"]
+				var orig_colors: PackedColorArray = buf["orig_colors"]
+				var custom0: PackedFloat32Array = buf["custom0"]
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), colors.size())
+				for vi in range(v_start, v_end):
+					var oc: Color = orig_colors[vi]
+					colors[vi] = Color(tint_col.r, tint_col.g, tint_col.b, oc.a)
+					if vi < custom0.size():
+						custom0[vi] = packed
+				buf["colors"] = colors
+				buf["custom0"] = custom0
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	# Single GPU surface commit per actually-modified chunk!
+	for dkey: String in dirty_surfaces:
+		var item: Dictionary = dirty_surfaces[dkey]
+		_commit_surface_buffer(item["mesh"], int(item["surface"]), item["buf"])
+
+	return dirty_surfaces.size()
+
+
 ## Clear any active per-block tint overlay applied by `tint_blocks()`, cleanly
 ## restoring each block's original vertex colors/CUSTOM0 plus any active scorch
 ## marks (and keeping hidden blocks hidden). Returns number of blocks cleared.
