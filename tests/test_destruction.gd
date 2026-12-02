@@ -36,6 +36,8 @@ func _ready() -> void:
 	await _test_destruction_explosive_chains_and_registry_overload()
 	await _test_destruction_world_cache()
 	await _test_destruction_deferred_scorch()
+	await _test_destruction_hp_by_thickness()
+	_test_dynamic_chunk_blast_kick()
 
 	print("")
 	print("=".repeat(60))
@@ -1309,3 +1311,134 @@ func _test_destruction_deferred_scorch() -> void:
 	root.queue_free()
 	await get_tree().process_frame
 
+
+
+
+func _test_destruction_hp_by_thickness() -> void:
+	_section("BlockDestructionSystem — hp_by_thickness, material_hp and edge_damage")
+
+	# How thick a block is to a blast.
+	var post_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.25, 3.0, 0.25))
+	var rail_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.12, 0.12, 2.0))
+	var plank_t: float = BlockDestructionSystem.structural_thickness(Vector3(0.12, 0.4, 2.0))
+	var slab_t: float = BlockDestructionSystem.structural_thickness(Vector3(10.0, 0.4, 10.0))
+	_assert(is_equal_approx(post_t, 0.25), "A square post is as thick as it is wide (%.3f)" % post_t)
+	_assert(is_equal_approx(BlockDestructionSystem.structural_thickness(Vector3(3.0, 0.25, 0.25)), post_t),
+		"Thickness does not depend on which way the block lies")
+	_assert(plank_t > rail_t and plank_t < 0.4, "A plank is thicker than a rail as thin, thinner than its width (%.3f)" % plank_t)
+	_assert(slab_t > 0.4 and slab_t < 2.0, "A wide slab is far thinner than a pillar its width (%.3f)" % slab_t)
+
+	var root := Node3D.new()
+	root.name = "ThicknessRoot"
+	add_child(root)
+	var blocks: Array = []
+	blocks.append(_make_box("th_floor", Vector3(30, 1, 30), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete"))
+	blocks.append(_make_box("th_rail", Vector3(0.05, 1, 0.05), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_post", Vector3(0.25, 1, 0.25), Vector3(1, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_pillar", Vector3(2, 2, 2), Vector3(3.5, 1, 0),
+		PackedStringArray(["destructible"]), "wood"))
+	blocks.append(_make_box("th_marked", Vector3(2, 2, 2), Vector3(-3.5, 1, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 80.0}))
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+	var rail: Block = blocks[1]
+	var post: Block = blocks[2]
+	var pillar: Block = blocks[3]
+	var marked: Block = blocks[4]
+
+	# Off (the default): every wood block has wood's HP.
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0})
+	_assert(sys.get_block_hp(rail.block_id) == 35.0 and sys.get_block_hp(pillar.block_id) == 35.0,
+		"Without hp_by_thickness a rail and a pillar of wood have the same HP")
+
+	# On: HP follows thickness; a written params.hp is left alone.
+	sys.setup(root, blocks, {"ground_y": 0.0, "hp_by_thickness": true})
+	_assert(is_equal_approx(sys.get_block_hp(post.block_id), 35.0),
+		"A block as thick as thickness_ref has its material's HP (%.1f)" % sys.get_block_hp(post.block_id))
+	_assert(is_equal_approx(sys.get_block_hp(rail.block_id), 7.0),
+		"A rail a fifth as thick has a fifth of it (%.1f)" % sys.get_block_hp(rail.block_id))
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 280.0),
+		"A pillar eight times as thick has eight times it (%.1f)" % sys.get_block_hp(pillar.block_id))
+	_assert(sys.get_block_hp(marked.block_id) == 80.0, "A block's own params.hp is taken as written")
+	var entry: Dictionary = sys.get_block_entry(pillar.block_id)
+	_assert(is_equal_approx(float(entry.get("thickness", 0.0)), 2.0) and is_equal_approx(float(entry.get("max_hp", 0.0)), 280.0),
+		"A block's entry reports its thickness and its full HP")
+
+	# One blast takes the thin things and only wounds the thick one, which takes three more.
+	var res := sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 100.0)
+	_assert(sys.is_destroyed(rail.block_id) and sys.is_destroyed(post.block_id) and (res["destroyed"] as Array).size() == 2,
+		"A blast destroys the rail and the post beside it")
+	_assert(not sys.is_destroyed(pillar.block_id) and pillar.block_id in res["damaged"]
+		and is_equal_approx(sys.get_block_hp(pillar.block_id), 215.0),
+		"The pillar two metres off is wounded, not destroyed (hp=%.1f)" % sys.get_block_hp(pillar.block_id))
+	var more: int = 0
+	while not sys.is_destroyed(pillar.block_id) and more < 10:
+		sys.apply_blast(pillar.position, 2.0, 100.0)
+		more += 1
+	_assert(more == 3, "It takes three more direct blasts to bring the pillar down (took %d)" % more)
+
+	# reset_all gives every block its thickness HP back.
+	sys.reset_all()
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 280.0) and is_equal_approx(sys.get_block_hp(rail.block_id), 7.0),
+		"reset_all restores HP by thickness")
+
+	# thickness_ref and the game's own material table.
+	sys.setup(root, blocks, {"ground_y": 0.0, "hp_by_thickness": true, "thickness_ref": 0.5, "material_hp": {"wood": 100.0}})
+	_assert(is_equal_approx(sys.get_block_hp(pillar.block_id), 400.0) and is_equal_approx(sys.get_block_hp(post.block_id), 50.0),
+		"material_hp and thickness_ref set the scale (pillar %.1f, post %.1f)" % [
+			sys.get_block_hp(pillar.block_id), sys.get_block_hp(post.block_id)])
+
+	# edge_damage: what is left of a blast at its rim. The marked block's face is 3 m from
+	# the blast, three quarters of the way out.
+	sys.setup(root, blocks, {"ground_y": 0.0})
+	sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 40.0)
+	var hp_default: float = sys.get_block_hp(marked.block_id)
+	sys.setup(root, blocks, {"ground_y": 0.0, "edge_damage": 0.0})
+	sys.apply_blast(Vector3(0.5, 0.5, 0), 4.0, 40.0)
+	var hp_sharp: float = sys.get_block_hp(marked.block_id)
+	_assert(is_equal_approx(hp_default, 80.0 - 40.0 * (1.0 - 0.75 * 0.7)),
+		"By default 30%% of a blast reaches its rim (hp=%.2f)" % hp_default)
+	_assert(is_equal_approx(hp_sharp, 80.0 - 40.0 * 0.25),
+		"edge_damage 0 fades a blast to nothing at its rim (hp=%.2f)" % hp_sharp)
+
+	root.free()
+
+
+func _test_dynamic_chunk_blast_kick() -> void:
+	_section("BlockDynamicChunk — a blast shoves a loose piece by its mass")
+
+	var com := Vector3(3.0, 1.0, 0.0)
+	var cfg := {"blast_origin": Vector3.ZERO, "blast_force": 15.0, "blast_reach": 12.0}
+	_assert(BlockDynamicChunk.blast_kick(com, 2.0, {}) == Vector3.ZERO, "No force, no shove")
+	_assert(BlockDynamicChunk.blast_kick(com, 2.0, {"blast_force": 15.0}) == Vector3.ZERO, "No origin, no shove")
+	var light: Vector3 = BlockDynamicChunk.blast_kick(com, 2.0, cfg)
+	var heavy: Vector3 = BlockDynamicChunk.blast_kick(com, 30.0, cfg)
+	_assert(light.x > 0.0 and light.y > 0.0, "The shove is away from the blast and a little up")
+	_assert(is_equal_approx(light.length() / heavy.length(), 15.0),
+		"A piece fifteen times as heavy is shoved a fifteenth as fast (%.2f against %.2f m/s)" % [light.length(), heavy.length()])
+	_assert(BlockDynamicChunk.blast_kick(com, 0.01, cfg).length() <= BlockDynamicChunk.MAX_BLAST_KICK + 0.001,
+		"However light the piece, the shove is capped")
+	_assert(BlockDynamicChunk.blast_kick(Vector3(20.0, 0.0, 0.0), 2.0, cfg) == Vector3.ZERO, "Nothing past the blast's reach")
+	_assert(BlockDynamicChunk.blast_kick(Vector3(9.0, 1.0, 0.0), 2.0, cfg).length() < light.length(),
+		"The shove fades with distance")
+
+	var island := {
+		"blocks": [{"center": com, "size": Vector3(1.0, 0.2, 1.0), "color": Color(0.5, 0.4, 0.3), "material": "wood"}],
+		"center_of_mass": com,
+		"total_mass": 2.0,
+		"pivot_point": com + Vector3.DOWN,
+		"tip_axis": Vector3.RIGHT,
+	}
+	var plain: BlockDynamicChunk = BlockDynamicChunk.create_from_island(island)
+	var shoved: BlockDynamicChunk = BlockDynamicChunk.create_from_island(island, cfg)
+	_assert((shoved.linear_velocity - plain.linear_velocity).is_equal_approx(light),
+		"create_from_island adds the shove to the piece it builds")
+	plain.free()
+	shoved.free()

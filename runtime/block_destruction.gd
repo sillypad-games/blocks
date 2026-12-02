@@ -5,6 +5,8 @@ extends RefCounted
 ## Works with BlockVoxelSlicer, BlockMeshMerger (track_blocks=true), and
 ## BlockCollisionMerger to support:
 ##   - Radial blast damage with linear distance falloff and per-block HP
+##   - HP by thickness ("hp_by_thickness"): a thick block takes more blasts than a thin
+##     one of the same material, so a pillar outlasts the planks hung from it
 ##   - Indestructible / anchor immunity
 ##   - In-place merged-mesh hole punching (BlockMeshMerger.hide_blocks) and
 ##     blast-rim charring (BlockMeshMerger.scorch_blocks)
@@ -31,6 +33,14 @@ const GROUND_ANCHOR_TOLERANCE := 0.35
 const ADJACENCY_TOLERANCE := 0.18
 const COLLAPSE_SEED_MARGIN := 1.6
 const SPATIAL_CELL_SIZE := 4.0
+## The share of a blast's damage that reaches its rim ("edge_damage").
+const DEFAULT_EDGE_DAMAGE := 0.3
+## "hp_by_thickness": a block this thick (structural_thickness(), metres) has its
+## material's HP; twice as thick, twice the HP ("thickness_ref").
+const DEFAULT_THICKNESS_REF := 0.25
+## The least and the most a block's thickness can scale its material's HP by.
+const THICKNESS_HP_MIN_SCALE := 0.1
+const THICKNESS_HP_MAX_SCALE := 80.0
 
 var _world_root: Node3D = null
 var _registry: BlockRegistry = null
@@ -38,6 +48,11 @@ var _ground_y: float = 0.0
 var _support_radius: float = DEFAULT_SUPPORT_RADIUS
 var _max_collapse_depth: int = DEFAULT_MAX_COLLAPSE_DEPTH
 var _default_hp: float = DEFAULT_HP
+var _edge_damage: float = DEFAULT_EDGE_DAMAGE
+var _hp_by_thickness: bool = false
+var _thickness_ref: float = DEFAULT_THICKNESS_REF
+## material_id -> HP, the game's own table ("material_hp"); read before the built-in one.
+var _material_hp: Dictionary = {}
 var _anchor_checker: Callable = Callable()
 var _use_structural_fea: bool = true
 var _defer_fracture_waves: bool = false
@@ -102,6 +117,14 @@ var _hidden_unmerged: Array[Dictionary] = []
 ##        "support_radius": float (default 28.0)
 ##        "max_collapse_depth": int (default 256)
 ##        "default_hp": float (default 50.0)
+##        "material_hp": Dictionary material_id -> HP, read before the built-in table
+##        "hp_by_thickness": bool (default false): scale each block's material HP by
+##            how thick it is (structural_thickness() / "thickness_ref"). A block's own
+##            params.hp is still taken as written.
+##        "thickness_ref": float metres (default 0.25): the thickness that has exactly
+##            the material's HP
+##        "edge_damage": float 0..1 (default 0.3): the share of a blast's damage left
+##            at its rim; damage falls in a straight line from the centre to there
 ##        "anchor_checker": Callable(block: Block) -> bool
 ##        "use_structural_fea": bool (default true)
 ##        "defer_fracture_waves": bool (default false): the caller commits each wave
@@ -413,8 +436,7 @@ func begin_predictive_blast(
 			continue
 		var dist: float = _distance_to_aabb(predicted_pos, entry["aabb"] as AABB)
 		if dist <= radius:
-			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
-			var dmg: float = damage * falloff
+			var dmg: float = _damage_at(damage, dist, radius)
 			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
 			if new_hp <= 0.0:
 				pred_direct_ids.append(bid)
@@ -844,6 +866,25 @@ func get_block_entry(block_id: String) -> Dictionary:
 	return _format_block_result(_entries[block_id], false)
 
 
+## How thick a block of `size` is to a blast, in metres: its thinnest dimension, drawn a
+## third of the way (in ratio) toward the next one up. A square post counts for its own
+## width; a plank for a little more than a rail as thin as it; a wide slab for a good deal
+## less than a pillar as wide as the slab.
+static func structural_thickness(size: Vector3) -> float:
+	var a: float = absf(size.x)
+	var b: float = absf(size.y)
+	var c: float = absf(size.z)
+	var thin: float = maxf(minf(a, minf(b, c)), 0.01)
+	var mid: float = maxf(a + b + c - maxf(a, maxf(b, c)) - minf(a, minf(b, c)), thin)
+	return pow(thin, 2.0 / 3.0) * pow(mid, 1.0 / 3.0)
+
+
+## The damage a blast of `damage` does at `dist` from its centre: all of it at the
+## centre, "edge_damage" of it at the rim, a straight line between.
+func _damage_at(damage: float, dist: float, radius: float) -> float:
+	return damage * (1.0 - clampf(dist / radius, 0.0, 1.0) * (1.0 - _edge_damage))
+
+
 # =========================================================================
 # Core Blast & Collapse Internals
 # =========================================================================
@@ -894,8 +935,7 @@ func _execute_blast(
 
 		var dist: float = _distance_to_aabb(origin, entry["aabb"] as AABB)
 		if dist <= radius:
-			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
-			var dmg: float = damage * falloff
+			var dmg: float = _damage_at(damage, dist, radius)
 			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
 			_hp[bid] = new_hp
 			if new_hp <= 0.0:
@@ -1167,6 +1207,10 @@ func _clear_state() -> void:
 	_support_radius = DEFAULT_SUPPORT_RADIUS
 	_max_collapse_depth = DEFAULT_MAX_COLLAPSE_DEPTH
 	_default_hp = DEFAULT_HP
+	_edge_damage = DEFAULT_EDGE_DAMAGE
+	_hp_by_thickness = false
+	_thickness_ref = DEFAULT_THICKNESS_REF
+	_material_hp = {}
 	_anchor_checker = Callable()
 	_use_structural_fea = true
 	_defer_fracture_waves = false
@@ -1198,6 +1242,14 @@ func _apply_config(cfg: Dictionary) -> void:
 		_max_collapse_depth = maxi(int(cfg["max_collapse_blocks"]), 0)
 	if cfg.has("default_hp"):
 		_default_hp = maxf(float(cfg["default_hp"]), 1.0)
+	if cfg.has("material_hp") and cfg["material_hp"] is Dictionary:
+		_material_hp = (cfg["material_hp"] as Dictionary).duplicate()
+	if cfg.has("hp_by_thickness"):
+		_hp_by_thickness = bool(cfg["hp_by_thickness"])
+	if cfg.has("thickness_ref"):
+		_thickness_ref = maxf(float(cfg["thickness_ref"]), 0.01)
+	if cfg.has("edge_damage"):
+		_edge_damage = clampf(float(cfg["edge_damage"]), 0.0, 1.0)
 	if cfg.has("anchor_checker") and cfg["anchor_checker"] is Callable:
 		_anchor_checker = cfg["anchor_checker"] as Callable
 	if cfg.has("use_structural_fea"):
@@ -1238,7 +1290,8 @@ func _index_block(block: Block) -> void:
 	if not is_grounded and _anchor_checker.is_valid():
 		is_grounded = bool(_anchor_checker.call(block))
 
-	var max_hp: float = _resolve_block_hp(block)
+	var thickness: float = structural_thickness(bounds["size"] as Vector3)
+	var max_hp: float = _resolve_block_hp(block, thickness)
 	var base_color: Color = BlockMaterials.get_color(block.material_id)
 	var final_color := Color(
 		base_color.r * block.color_tint.r,
@@ -1264,6 +1317,7 @@ func _index_block(block: Block) -> void:
 		"explosive": is_explosive,
 		"grounded": is_grounded,
 		"max_hp": max_hp,
+		"thickness": thickness,
 		"explosion_radius": exp_radius,
 		"explosion_damage": exp_damage,
 	}
@@ -1276,12 +1330,23 @@ func _index_block(block: Block) -> void:
 	_grid_insert(block.block_id, aabb)
 
 
-func _resolve_block_hp(block: Block) -> float:
+## A block's HP: its own params.hp as written, or its material's HP, scaled by how thick
+## it is when "hp_by_thickness" is on. An explosive stays as touchy as it was.
+func _resolve_block_hp(block: Block, thickness: float) -> float:
 	if block.params.has("hp"):
 		return maxf(float(block.params["hp"]), 1.0)
-	if block.has_tag("glass") or block.material_id == "glass":
-		return 15.0
 	if block.has_tag("explosive"):
+		return 15.0
+	var base: float = _material_base_hp(block)
+	if not _hp_by_thickness:
+		return base
+	return maxf(base * clampf(thickness / _thickness_ref, THICKNESS_HP_MIN_SCALE, THICKNESS_HP_MAX_SCALE), 1.0)
+
+
+func _material_base_hp(block: Block) -> float:
+	if _material_hp.has(block.material_id):
+		return maxf(float(_material_hp[block.material_id]), 1.0)
+	if block.has_tag("glass") or block.material_id == "glass":
 		return 15.0
 	if block.material_id in ["wood", "wood_light", "wood_dark", "wood_plank"]:
 		return 35.0
@@ -1290,18 +1355,22 @@ func _resolve_block_hp(block: Block) -> float:
 	return _default_hp
 
 
-func _compute_world_bounds(block: Block) -> Dictionary:
-	var dims: Vector3
+## The box a block fills in its own frame, in metres (a round shape's is the box round
+## it). What the engine measures a block by: its bounds, its thickness, its HP.
+static func block_dims(block: Block) -> Vector3:
 	var s: Vector3 = block.collision_size
 	match block.collision_shape:
 		BlockCategories.SHAPE_CYLINDER, BlockCategories.SHAPE_CAPSULE, BlockCategories.SHAPE_SPHERE, BlockCategories.SHAPE_CONE, BlockCategories.SHAPE_DOME, BlockCategories.SHAPE_ROCK:
 			var h: float = s.y if s.y > 0.001 else s.x * 2.0
-			dims = Vector3(s.x * 2.0, h, s.x * 2.0) * block.scale_factor
+			return Vector3(s.x * 2.0, h, s.x * 2.0) * block.scale_factor
 		BlockCategories.SHAPE_TORUS, BlockCategories.SHAPE_ARCH:
 			var ring_h: float = maxf((s.y - s.x) * 2.0, 0.5)
-			dims = Vector3(s.y * 2.0, ring_h, s.y * 2.0) * block.scale_factor
-		_:
-			dims = s * block.scale_factor
+			return Vector3(s.y * 2.0, ring_h, s.y * 2.0) * block.scale_factor
+	return s * block.scale_factor
+
+
+func _compute_world_bounds(block: Block) -> Dictionary:
+	var dims: Vector3 = block_dims(block)
 
 	var center: Vector3
 	var rot_basis: Basis
@@ -1395,6 +1464,8 @@ func _format_block_result(entry: Dictionary, is_collapsed: bool) -> Dictionary:
 		"tags": entry["tags"],
 		"is_collapsed": is_collapsed,
 		"block": entry["block"],
+		"thickness": entry["thickness"],
+		"max_hp": entry["max_hp"],
 		"explosion_radius": entry["explosion_radius"],
 		"explosion_damage": entry["explosion_damage"],
 	}
