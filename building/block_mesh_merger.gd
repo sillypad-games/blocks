@@ -45,6 +45,16 @@ const PAIR_HASH_CELL := 4.0
 ## Visibility range for chunked merged meshes. Safe because chunk AABBs are ≤16m.
 const CHUNK_VIS_RANGE := 80.0
 
+## Metadata key stored on `asm_root` when block-level destruction tracking is enabled.
+## Maps `block_id -> Array[{mesh, surface, v_start, v_count, i_start, i_count, center}]`.
+const META_DESTRUCT_INDEX := "destruct_mesh_index"
+
+## Metadata key stored on each tracked merged `MeshInstance3D`.
+## Array of per-surface buffer dicts `{vertices, orig_vertices, indices, orig_indices,
+## colors, orig_colors, custom0, orig_custom0, arrays, fmt_flags, material,
+## hidden_blocks, scorch_levels}`.
+const META_DESTRUCT_BUFFERS := "destruct_mesh_buffers"
+
 ## GC-91 tint stamp encoding: ONE float per vertex (ARRAY_CUSTOM_R_FLOAT),
 ## 1 + r8*65536 + g8*256 + b8 for a stamped vertex, 0.0 for an unstamped one
 ## (the shader then uses the material's tint_color). Every value is an integer
@@ -63,6 +73,29 @@ static func pack_tint(c: Color) -> float:
 	var g8: int = clampi(int(round(c.g * 255.0)), 0, 255)
 	var b8: int = clampi(int(round(c.b * 255.0)), 0, 255)
 	return 1.0 + float(r8) * 65536.0 + float(g8) * 256.0 + float(b8)
+
+
+## Decode a packed float tint back into an RGB Color (0.0 -> Color.WHITE).
+static func unpack_tint(packed: float) -> Color:
+	if packed < 1.0:
+		return Color.WHITE
+	var v: int = int(round(packed - 1.0))
+	var r8: int = clampi((v >> 16) & 0xFF, 0, 255)
+	var g8: int = clampi((v >> 8) & 0xFF, 0, 255)
+	var b8: int = clampi(v & 0xFF, 0, 255)
+	return Color(float(r8) / 255.0, float(g8) / 255.0, float(b8) / 255.0, 1.0)
+
+
+static func _is_destructible_block(block) -> bool:
+	if block == null:
+		return false
+	if block.tags.has("indestructible"):
+		return false
+	return (
+		block.tags.has("destructible")
+		or block.tags.has("explosive")
+		or block.interaction == BlockCategories.INTERACT_DESTRUCTIBLE
+	)
 
 
 ## Converts RGBA8 stamp bytes (4 per vertex, a > 127 = stamped) — the form the
@@ -127,17 +160,27 @@ const SEED_SIZE_REF := 4.0
 
 ## Merge same-material meshes under an assembly root node.
 ## blocks: Array of Block resources belonging to this assembly.
+## track_blocks: when true (or auto-enabled when any block is tagged "destructible"
+##   or "explosive"), disables internal face culling for tracked blocks and builds
+##   META_DESTRUCT_INDEX + META_DESTRUCT_BUFFERS for fast runtime hide/scorch/restore.
 ## Small assemblies (extent <= MAX_MERGE_EXTENT) merge all blocks together.
 ## Large assemblies are split into CHUNK_SIZE spatial buckets and merged per-chunk,
 ## enabling terrain, perimeter, and forest ring assemblies to benefit from merging
 ## while keeping each chunk's AABB small enough for visibility_range culling.
-static func merge(asm_root: Node3D, blocks: Array) -> void:
+## Returns the number of merged MeshInstance3D nodes created.
+static func merge(asm_root: Node3D, blocks: Array, track_blocks: bool = false) -> int:
+	if blocks.is_empty():
+		return 0
+
+	var effective_track: bool = track_blocks
 	# Compute spatial extent
 	var min_x := INF
 	var max_x := -INF
 	var min_z := INF
 	var max_z := -INF
 	for block in blocks:
+		if not effective_track and _is_destructible_block(block):
+			effective_track = true
 		var p: Vector3 = block.get_meta("local_position", block.position)
 		min_x = minf(min_x, p.x)
 		max_x = maxf(max_x, p.x)
@@ -147,19 +190,23 @@ static func merge(asm_root: Node3D, blocks: Array) -> void:
 
 	if extent <= MAX_MERGE_EXTENT:
 		# Small assembly — merge all blocks into one group (existing behavior)
-		_merge_group(asm_root, blocks, "", extent)
-		return
+		return _merge_group(asm_root, blocks, "", extent, effective_track)
 
 	# Large assembly — bucket blocks into spatial chunks and merge each independently
 	var chunks := _bucket_by_chunk(blocks, CHUNK_SIZE)
 	var chunks_merged := 0
+	var draws_merged := 0
 	for chunk_key: String in chunks:
 		var chunk_blocks: Array = chunks[chunk_key]
 		if chunk_blocks.size() >= MIN_MERGE_BLOCKS:
-			chunks_merged += _merge_group(asm_root, chunk_blocks, chunk_key, CHUNK_SIZE)
+			var m := _merge_group(asm_root, chunk_blocks, chunk_key, CHUNK_SIZE, effective_track)
+			if m > 0:
+				chunks_merged += 1
+				draws_merged += m
 	if chunks_merged > 0:
 		print("[BlockMeshMerger] Chunked merge: %d chunks merged in '%s' (extent=%.0fm, %d chunks total)" % [
 			chunks_merged, asm_root.name, extent, chunks.size()])
+	return draws_merged
 
 
 ## Bucket blocks into spatial chunks by their XZ position on a grid.
@@ -178,8 +225,11 @@ static func _bucket_by_chunk(blocks: Array, chunk_size: float) -> Dictionary:
 
 
 ## Core merge logic for a group of blocks (full assembly or single chunk).
-## Returns 1 if any meshes were merged, 0 otherwise.
-static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, extent: float) -> int:
+## Returns the number of merged MeshInstance3D nodes created.
+static func _merge_group(
+	asm_root: Node3D, blocks: Array, chunk_id: String, extent: float,
+	track_blocks: bool = false
+) -> int:
 	var is_chunk := not chunk_id.is_empty()
 
 	# Identify blocks tagged "no_merge" (moving platforms, dynamic springs, etc.)
@@ -260,6 +310,8 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 			"transform": rel_xform,
 			"node": mesh_inst,
 			"shape": block.collision_shape,
+			"block_id": block.block_id,
+			"center": rel_xform.origin,
 			# Does surface 0 carry UVs? generate_tangents() below is a hard ERROR
 			# without them, and a failed commit yields an invalid merged mesh —
 			# geometry that silently does not render while its collision survives.
@@ -273,9 +325,13 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 			# block actually carries is a runtime error that aborts the whole
 			# merge, leaving the assembly with no merged mesh at all.
 			"vert_count": int(surf["vert_count"]),
+			"idx_count": int(surf["idx_count"]),
 			# Walkable surfaces merge but must NEVER be a face-cull source or
 			# target — see the note above the WALKABLE branch in the collect loop.
 			"walkable": block.interaction == BlockCategories.INTERACT_WALKABLE,
+			# Tracked/destructible blocks keep all 6 faces so hiding one block
+			# never exposes hollow back-face holes on its neighbours.
+			"no_face_cull": track_blocks or _is_destructible_block(block),
 			# GC-93 seed stamp — see the block comment at the top of this file.
 			"seed": _block_seed(block),
 			# GC-91 tint stamp — a=1 means "tinted"; packed into ARRAY_CUSTOM0
@@ -324,8 +380,11 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 		# through a per-vertex SurfaceTool instead would cost a GDScript loop
 		# over ~96 vertices per box across the whole world.
 		var span_counts := PackedInt32Array()
+		var span_idx_counts := PackedInt32Array()
 		var span_colors := PackedColorArray()
 		var span_tints := PackedColorArray()   # GC-91: per-span tint for ARRAY_CUSTOM0
+		var span_ids: Array[String] = []
+		var span_centers: Array[Vector3] = []
 
 		for i: int in range(meshes.size()):
 			var entry: Dictionary = meshes[i]
@@ -356,14 +415,22 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 					# index() above deduplicated, so the committed length — not
 					# the number of add_vertex calls — is what got appended.
 					span_counts.append(sub_mesh.surface_get_array_len(0))
+					var sub_arrays := sub_mesh.surface_get_arrays(0)
+					var sub_ic := (sub_arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size() if (sub_arrays.size() > Mesh.ARRAY_INDEX and sub_arrays[Mesh.ARRAY_INDEX] != null) else 0
+					span_idx_counts.append(sub_ic)
 					span_colors.append(_seed_color(entry))
 					span_tints.append(entry["tint"])
+					span_ids.append(str(entry["block_id"]))
+					span_centers.append(entry["center"])
 			else:
 				# No faces to cull — use fast path
 				st.append_from(entry["mesh"], 0, entry["transform"])
 				span_counts.append(int(entry["vert_count"]))
+				span_idx_counts.append(int(entry["idx_count"]))
 				span_colors.append(_seed_color(entry))
 				span_tints.append(entry["tint"])
+				span_ids.append(str(entry["block_id"]))
+				span_centers.append(entry["center"])
 
 		# Do NOT call generate_normals() — source meshes already have correct
 		# per-face normals (flat shading). Regenerating would smooth-average 90°
@@ -383,7 +450,7 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 		if all_have_uv:
 			st.generate_tangents()
 		var merged_mesh: ArrayMesh = st.commit()
-		merged_mesh = _stamp_seeds(merged_mesh, span_counts, span_colors, span_tints)
+		merged_mesh = _stamp_seeds(merged_mesh, span_counts, span_colors, span_tints, track_blocks)
 
 		var merged_inst := MeshInstance3D.new()
 		var name_suffix := ("_c" + chunk_id) if is_chunk else ""
@@ -400,6 +467,8 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 		# origin IS near their vertices.
 
 		asm_root.add_child(merged_inst)
+		if track_blocks:
+			_register_tracked_mesh(asm_root, merged_inst, span_ids, span_counts, span_idx_counts, span_centers)
 		merged_count += 1
 
 		# Remove original mesh nodes immediately (not queue_free) so that
@@ -416,7 +485,7 @@ static func _merge_group(asm_root: Node3D, blocks: Array, chunk_id: String, exte
 		print("[BlockMeshMerger] Mesh merge: %d meshes → %d draws in '%s' (extent=%.0fm%s)" % [
 			removed_count, merged_count, asm_root.name, extent, cull_info])
 
-	return 1 if merged_count > 0 else 0
+	return merged_count
 
 
 ## Detect shared internal faces between touching axis-aligned BoxMesh pairs.
@@ -455,7 +524,7 @@ static func _find_culled_faces(meshes: Array) -> Dictionary:
 		# a landing slab boxed in by neighbours is precisely the shape that loses
 		# its top face — the "walkable-but-invisible" defect. Merging them is safe;
 		# culling them is not, so only the culling half is refused here.
-		if bool(entry.get("walkable", false)):
+		if bool(entry.get("walkable", false)) or bool(entry.get("no_face_cull", false)):
 			aabb_data[i] = null
 			continue
 		if entry["shape"] != BlockCategories.SHAPE_BOX:
@@ -821,7 +890,8 @@ static func decode_size(channel: float) -> float:
 ## visible only as flatness; corrupting it is visible as wrong colour.
 static func _stamp_seeds(
 	mesh: ArrayMesh, span_counts: PackedInt32Array, span_colors: PackedColorArray,
-	span_tints: PackedColorArray = PackedColorArray()
+	span_tints: PackedColorArray = PackedColorArray(),
+	force_custom0: bool = false
 ) -> ArrayMesh:
 	if mesh == null or mesh.get_surface_count() == 0 or span_counts.is_empty():
 		return mesh
@@ -846,16 +916,18 @@ static func _stamp_seeds(
 	var arrays: Array = mesh.surface_get_arrays(0)
 	arrays[Mesh.ARRAY_COLOR] = colors
 	# GC-91 tint stamp → ARRAY_CUSTOM0 as one packed float (TINT_FORMAT, 4
-	# bytes/vertex). Only written when at least one span is tinted; an
-	# all-untinted surface pays nothing and the shader reads 0 (= "use the
+	# bytes/vertex). Only written when at least one span is tinted (or when
+	# force_custom0 is true for destructible scorch painting); an all-untinted
+	# untracked surface pays nothing and the shader reads 0 (= "use the
 	# tint_color uniform") for its missing attribute on every renderer.
 	var fmt_flags: int = 0
 	if span_tints.size() == span_counts.size():
-		var any_tint := false
-		for t: Color in span_tints:
-			if t.a > 0.5:
-				any_tint = true
-				break
+		var any_tint := force_custom0
+		if not any_tint:
+			for t: Color in span_tints:
+				if t.a > 0.5:
+					any_tint = true
+					break
 		if any_tint:
 			# ARRAY_CUSTOM0 as R_FLOAT must be a PackedFloat32Array of ONE float
 			# per vertex — any other packed type makes add_surface_from_arrays
@@ -886,14 +958,14 @@ static func _stamp_seeds(
 	return stamped
 
 
-## Surface 0's UV presence and vertex count, from a single arrays fetch.
+## Surface 0's UV presence, vertex count, and index count, from a single arrays fetch.
 ##
 ## `Mesh` exposes surface_get_arrays() but NOT surface_get_array_len() — that is
 ## declared on ArrayMesh, and a block's visual is a PrimitiveMesh (BoxMesh,
 ## CylinderMesh, …). Reading the length off the vertex array is the portable way
 ## to ask a Mesh how many vertices it has.
 static func _surface_info(mesh: Mesh) -> Dictionary:
-	var info := {"has_uv": false, "vert_count": 0}
+	var info := {"has_uv": false, "vert_count": 0, "idx_count": 0}
 	if mesh == null or mesh.get_surface_count() == 0:
 		return info
 	var arrays: Array = mesh.surface_get_arrays(0)
@@ -903,6 +975,8 @@ static func _surface_info(mesh: Mesh) -> Dictionary:
 		info["has_uv"] = (arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array).size() > 0
 	if arrays[Mesh.ARRAY_VERTEX] != null:
 		info["vert_count"] = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+		info["idx_count"] = (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size()
 	return info
 
 
@@ -914,3 +988,355 @@ static func _surface_has_uv(mesh: Mesh) -> bool:
 		return false
 	var uv = arrays[Mesh.ARRAY_TEX_UV]
 	return uv != null and (uv as PackedVector2Array).size() > 0
+
+
+# =========================================================================
+# Runtime Destructible Mesh Operations (Hole Punching, Scorching, Restore)
+# =========================================================================
+
+## Record per-block vertex/index spans on `asm_root` (META_DESTRUCT_INDEX) and
+## CPU surface buffers on `merged_inst` (META_DESTRUCT_BUFFERS) for O(local)
+## runtime hiding, scorching, and instant full restore without rebuilding blocks.
+static func _register_tracked_mesh(
+	asm_root: Node3D,
+	merged_inst: MeshInstance3D,
+	span_ids: Array[String],
+	span_counts: PackedInt32Array,
+	span_idx_counts: PackedInt32Array,
+	span_centers: Array[Vector3]
+) -> void:
+	var am := merged_inst.mesh as ArrayMesh
+	if am == null or am.get_surface_count() == 0:
+		return
+	var arrays: Array = am.surface_get_arrays(0)
+	if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
+		return
+
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var expected_v := 0
+	for vc: int in span_counts:
+		expected_v += vc
+	if expected_v != verts.size():
+		push_warning("[BlockMeshMerger] Tracked span mismatch: %d vs %d vertices" % [expected_v, verts.size()])
+		return
+
+	var indices := PackedInt32Array()
+	if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+		indices = arrays[Mesh.ARRAY_INDEX]
+
+	var expected_i := 0
+	for ic: int in span_idx_counts:
+		expected_i += ic
+	var use_exact_idx_spans: bool = (not indices.is_empty()) and (expected_i == indices.size())
+
+	var colors := PackedColorArray()
+	if arrays.size() > Mesh.ARRAY_COLOR and arrays[Mesh.ARRAY_COLOR] != null:
+		colors = arrays[Mesh.ARRAY_COLOR]
+	if colors.size() != verts.size():
+		colors = PackedColorArray()
+		colors.resize(verts.size())
+		colors.fill(Color.WHITE)
+
+	var custom0 := PackedFloat32Array()
+	var fmt_flags: int = 0
+	if arrays.size() > Mesh.ARRAY_CUSTOM0 and arrays[Mesh.ARRAY_CUSTOM0] != null:
+		custom0 = arrays[Mesh.ARRAY_CUSTOM0]
+	if custom0.size() == verts.size() and not custom0.is_empty():
+		fmt_flags = TINT_FORMAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+	else:
+		custom0 = PackedFloat32Array()
+		custom0.resize(verts.size())
+		custom0.fill(0.0)
+		fmt_flags = TINT_FORMAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+
+	var surf_buf := {
+		"vertices": verts.duplicate(),
+		"orig_vertices": verts.duplicate(),
+		"indices": indices.duplicate(),
+		"orig_indices": indices.duplicate(),
+		"colors": colors.duplicate(),
+		"orig_colors": colors.duplicate(),
+		"custom0": custom0.duplicate(),
+		"orig_custom0": custom0.duplicate(),
+		"arrays": arrays,
+		"fmt_flags": fmt_flags,
+		"material": am.surface_get_material(0),
+		"hidden_blocks": {},
+		"scorch_levels": {},
+	}
+	merged_inst.set_meta(META_DESTRUCT_BUFFERS, [surf_buf])
+
+	var index: Dictionary = asm_root.get_meta(META_DESTRUCT_INDEX, {})
+	var v_cursor := 0
+	var i_cursor := 0
+	for k in range(span_counts.size()):
+		var v_cnt: int = span_counts[k]
+		var i_cnt: int = span_idx_counts[k] if use_exact_idx_spans else 0
+		var bid: String = span_ids[k] if k < span_ids.size() else ""
+		var ctr: Vector3 = span_centers[k] if k < span_centers.size() else Vector3.ZERO
+		if not bid.is_empty():
+			if not index.has(bid):
+				index[bid] = []
+			(index[bid] as Array).append({
+				"mesh": merged_inst,
+				"surface": 0,
+				"v_start": v_cursor,
+				"v_count": v_cnt,
+				"i_start": i_cursor if use_exact_idx_spans else -1,
+				"i_count": i_cnt,
+				"center": ctr,
+			})
+		v_cursor += v_cnt
+		if use_exact_idx_spans:
+			i_cursor += i_cnt
+
+	asm_root.set_meta(META_DESTRUCT_INDEX, index)
+
+
+## Hide one or more tracked blocks in merged meshes under `root` by degenerating
+## their triangles (collapsing vertices + zeroing index ranges) and committing
+## each affected surface once. Accepts Array[String], Array, PackedStringArray,
+## or Dictionary (keys used as block IDs). Returns number of blocks hidden.
+static func hide_blocks(root: Node, block_ids) -> int:
+	if root == null:
+		return 0
+	var ids: Array[String] = _normalize_block_ids(block_ids)
+	if ids.is_empty():
+		return 0
+
+	var indices := _collect_destruct_indices(root)
+	if indices.is_empty():
+		return 0
+
+	var dirty_surfaces: Dictionary = {}  # "inst_id:surf" -> {mesh, surface, buf}
+	var newly_hidden: Dictionary = {}
+
+	for bid: String in ids:
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			var entries: Array = index[bid]
+			for rec: Dictionary in entries:
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				var hidden_map: Dictionary = buf["hidden_blocks"]
+				if hidden_map.has(bid):
+					continue
+				hidden_map[bid] = true
+				newly_hidden[bid] = true
+
+				var verts: PackedVector3Array = buf["vertices"]
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), verts.size())
+				for vi in range(v_start, v_end):
+					verts[vi] = Vector3.ZERO
+				buf["vertices"] = verts
+
+				var i_start: int = int(rec.get("i_start", -1))
+				var i_count: int = int(rec.get("i_count", 0))
+				if i_start >= 0 and i_count > 0:
+					var idxs: PackedInt32Array = buf["indices"]
+					if not idxs.is_empty():
+						var i_end: int = mini(i_start + i_count, idxs.size())
+						for ii in range(i_start, i_end):
+							idxs[ii] = 0
+						buf["indices"] = idxs
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	for dkey: String in dirty_surfaces:
+		var item: Dictionary = dirty_surfaces[dkey]
+		_commit_surface_buffer(item["mesh"], int(item["surface"]), item["buf"])
+
+	return newly_hidden.size()
+
+
+## Darken/scorch surviving tracked blocks around a blast crater in-place.
+## `targets` may be EITHER:
+##   - Dictionary mapping `block_id: String -> amount: float` (0..0.85), OR
+##   - Array / PackedStringArray of block IDs, all scorched by `intensity`.
+## Darkens both ARRAY_COLOR and packed ARRAY_CUSTOM0 tint so charring is visible
+## on both custom shaders (CUSTOM0 tint) and StandardMaterial3D (vertex COLOR).
+## Returns number of blocks scorched.
+static func scorch_blocks(root: Node, targets, intensity: float = 0.5) -> int:
+	if root == null:
+		return 0
+
+	var scorch_map: Dictionary = {}
+	if targets is Dictionary:
+		for k in (targets as Dictionary):
+			var amt: float = clampf(float((targets as Dictionary)[k]), 0.0, 0.85)
+			if amt > 0.001:
+				scorch_map[str(k)] = amt
+	elif targets is Array or targets is PackedStringArray:
+		var clamped := clampf(intensity, 0.0, 0.85)
+		if clamped > 0.001:
+			for item in targets:
+				var bid := str(item)
+				if not bid.is_empty():
+					scorch_map[bid] = clamped
+	else:
+		return 0
+
+	if scorch_map.is_empty():
+		return 0
+
+	var indices := _collect_destruct_indices(root)
+	if indices.is_empty():
+		return 0
+
+	var dirty_surfaces: Dictionary = {}
+	var scorched_set: Dictionary = {}
+	var char_tint := Color(0.10, 0.08, 0.07, 1.0)
+
+	for bid: String in scorch_map:
+		var req_amt: float = float(scorch_map[bid])
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			var entries: Array = index[bid]
+			for rec: Dictionary in entries:
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				if (buf["hidden_blocks"] as Dictionary).has(bid):
+					continue
+
+				var levels: Dictionary = buf["scorch_levels"]
+				var prev_amt: float = float(levels.get(bid, 0.0))
+				var amt: float = maxf(prev_amt, req_amt)
+				levels[bid] = amt
+				scorched_set[bid] = true
+
+				var colors: PackedColorArray = buf["colors"]
+				var orig_colors: PackedColorArray = buf["orig_colors"]
+				var custom0: PackedFloat32Array = buf["custom0"]
+				var orig_custom0: PackedFloat32Array = buf["orig_custom0"]
+
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), colors.size())
+				for vi in range(v_start, v_end):
+					var oc: Color = orig_colors[vi]
+					colors[vi] = Color(
+						lerpf(oc.r, 0.06, amt),
+						lerpf(oc.g, 0.05, amt),
+						lerpf(oc.b, 0.04, amt),
+						oc.a
+					)
+					if vi < custom0.size() and vi < orig_custom0.size():
+						var base_t: Color = unpack_tint(orig_custom0[vi])
+						custom0[vi] = pack_tint(base_t.lerp(char_tint, amt))
+				buf["colors"] = colors
+				buf["custom0"] = custom0
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	for dkey: String in dirty_surfaces:
+		var item: Dictionary = dirty_surfaces[dkey]
+		_commit_surface_buffer(item["mesh"], int(item["surface"]), item["buf"])
+
+	return scorched_set.size()
+
+
+## Instantly restore all hidden and scorched blocks across all tracked merged
+## meshes under `root` back to their original vertex/index/color/custom0 buffers.
+## Returns total number of unique hidden/scorched blocks restored.
+static func restore_all(root: Node) -> int:
+	if root == null:
+		return 0
+
+	var restored_ids: Dictionary = {}
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D and n.has_meta(META_DESTRUCT_BUFFERS):
+			var mi := n as MeshInstance3D
+			var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+			for s_idx in range(bufs.size()):
+				var buf: Dictionary = bufs[s_idx]
+				var hidden_map: Dictionary = buf["hidden_blocks"]
+				var scorch_map: Dictionary = buf["scorch_levels"]
+				if hidden_map.is_empty() and scorch_map.is_empty():
+					continue
+				for bid in hidden_map:
+					restored_ids[bid] = true
+				for bid in scorch_map:
+					restored_ids[bid] = true
+				buf["vertices"] = (buf["orig_vertices"] as PackedVector3Array).duplicate()
+				buf["indices"] = (buf["orig_indices"] as PackedInt32Array).duplicate()
+				buf["colors"] = (buf["orig_colors"] as PackedColorArray).duplicate()
+				buf["custom0"] = (buf["orig_custom0"] as PackedFloat32Array).duplicate()
+				hidden_map.clear()
+				scorch_map.clear()
+				_commit_surface_buffer(mi, s_idx, buf)
+		for child in n.get_children():
+			stack.append(child)
+
+	return restored_ids.size()
+
+
+## Commit a modified surface buffer back to its ArrayMesh safely across
+## Forward+, Mobile, Compatibility, and Headless Dummy renderers.
+static func _commit_surface_buffer(mi: MeshInstance3D, surface_idx: int, buf: Dictionary) -> void:
+	var am := mi.mesh as ArrayMesh
+	if am == null:
+		return
+	var arrays: Array = buf["arrays"]
+	arrays[Mesh.ARRAY_VERTEX] = buf["vertices"]
+	var idxs: PackedInt32Array = buf["indices"]
+	if not idxs.is_empty():
+		arrays[Mesh.ARRAY_INDEX] = idxs
+	var colors: PackedColorArray = buf["colors"]
+	if not colors.is_empty():
+		arrays[Mesh.ARRAY_COLOR] = colors
+	var custom0: PackedFloat32Array = buf["custom0"]
+	if not custom0.is_empty():
+		arrays[Mesh.ARRAY_CUSTOM0] = custom0
+
+	am.clear_surfaces()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, int(buf.get("fmt_flags", 0)))
+	var mat: Material = buf.get("material") as Material
+	if mat != null and am.get_surface_count() > surface_idx:
+		am.surface_set_material(surface_idx, mat)
+
+
+static func _collect_destruct_indices(root: Node) -> Array[Dictionary]:
+	var found: Array[Dictionary] = []
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n.has_meta(META_DESTRUCT_INDEX):
+			var idx = n.get_meta(META_DESTRUCT_INDEX)
+			if idx is Dictionary:
+				found.append(idx as Dictionary)
+		for child in n.get_children():
+			stack.append(child)
+	return found
+
+
+static func _normalize_block_ids(block_ids) -> Array[String]:
+	var out: Array[String] = []
+	if block_ids is Dictionary:
+		for k in (block_ids as Dictionary):
+			var s := str(k)
+			if not s.is_empty():
+				out.append(s)
+	elif block_ids is Array or block_ids is PackedStringArray:
+		for item in block_ids:
+			var s := str(item)
+			if not s.is_empty():
+				out.append(s)
+	return out

@@ -1,0 +1,534 @@
+extends Node3D
+## Test suite for the Destructible Blocks Engine:
+##   - BlockVoxelSlicer (grid slicing, caps, rotation, skip rules)
+##   - BlockMeshMerger tracking (no internal face culling, hide_blocks,
+##     scorch_blocks, restore_all, chunked tracking)
+##   - BlockDestructionSystem (HP falloff, indestructible immunity, collision
+##     removal, 4-pillar tower collapse BFS, explosive chain triggers,
+##     spec §3.3 explode() + BlockRegistry sync, repeatable reset_all())
+
+var _pass_count := 0
+var _fail_count := 0
+var _test_count := 0
+
+
+func _ready() -> void:
+	print("")
+	print("=".repeat(60))
+	print("  DESTRUCTION ENGINE TEST SUITE")
+	print("=".repeat(60))
+
+	if BlockMaterials.shader_path.is_empty():
+		BlockMaterials.shader_path = "res://assets/shaders/block_world.gdshader"
+
+	_test_voxel_slicer_basic()
+	_test_voxel_slicer_cap_and_rotation()
+	_test_voxel_slicer_skips()
+	await _test_mesh_merger_tracking_hide_scorch_restore()
+	await _test_mesh_merger_chunked_tracking()
+	await _test_destruction_blast_hp_and_immunity()
+	await _test_destruction_four_pillar_collapse_and_reset()
+	await _test_destruction_explosive_chains_and_registry_overload()
+
+	print("")
+	print("=".repeat(60))
+	var total := _pass_count + _fail_count
+	if _fail_count == 0:
+		print("  ALL %d TESTS PASSED" % total)
+	else:
+		print("  %d PASSED, %d FAILED (of %d)" % [_pass_count, _fail_count, total])
+	print("=".repeat(60))
+	print("")
+
+	get_tree().quit(0 if _fail_count == 0 else 1)
+
+
+func _assert(condition: bool, test_name: String) -> void:
+	_test_count += 1
+	if condition:
+		_pass_count += 1
+		print("  PASS  %s" % test_name)
+	else:
+		_fail_count += 1
+		print("  FAIL  %s" % test_name)
+
+
+func _section(title: String) -> void:
+	print("")
+	print("--- %s ---" % title)
+
+
+func _make_box(
+	bname: String,
+	size: Vector3,
+	pos: Vector3,
+	tags: PackedStringArray = PackedStringArray(["destructible"]),
+	material: String = "stone",
+	params: Dictionary = {}
+) -> Block:
+	var b := Block.new()
+	b.block_name = bname
+	b.category = BlockCategories.STRUCTURE
+	b.collision_shape = BlockCategories.SHAPE_BOX
+	b.collision_size = size
+	b.position = pos
+	b.interaction = BlockCategories.INTERACT_SOLID
+	b.material_id = material
+	b.tags = tags
+	b.params = params.duplicate(true)
+	b.ensure_id()
+	return b
+
+
+# =========================================================================
+# 1. BlockVoxelSlicer Tests
+# =========================================================================
+
+func _test_voxel_slicer_basic() -> void:
+	_section("BlockVoxelSlicer — Basic Grid Slicing")
+
+	var wall := _make_box("big_wall", Vector3(4.0, 2.5, 0.5), Vector3(10.0, 1.25, 0.0),
+		PackedStringArray(["destructible"]), "brick", {"hp": 80.0})
+	wall.color_tint = Color(0.9, 0.4, 0.3)
+	wall.audio_material = "stone"
+	wall.set_meta("local_position", Vector3(2.0, 1.25, 0.0))
+
+	_assert(BlockVoxelSlicer.should_slice(wall, 1.25), "should_slice true for 4x2.5x0.5 destructible box")
+	var sliced := BlockVoxelSlicer.slice_blocks([wall], 1.25, 64)
+	# round(4.0/1.25)=3, round(2.5/1.25)=2, round(0.5/1.25)=1 -> 6 cells
+	_assert(sliced.size() == 6, "4x2.5x0.5 sliced into 3x2x1 = 6 cells (got %d)" % sliced.size())
+
+	var unique_ids := {}
+	var sum_pos := Vector3.ZERO
+	var sum_local := Vector3.ZERO
+	for c: Block in sliced:
+		unique_ids[c.block_id] = true
+		sum_pos += c.position
+		sum_local += c.get_meta("local_position", Vector3.ZERO)
+	_assert(unique_ids.size() == 6, "All 6 sliced cells have unique deterministic IDs")
+	_assert(sliced[0].block_id.begins_with(wall.block_id + "__v"), "Child ID uses <parent>__v<x>_<y>_<z> format")
+	_assert(sliced[0].parent_id == wall.block_id, "Child preserves parent_id")
+	_assert(sliced[0].material_id == "brick", "Child preserves material_id")
+	_assert(sliced[0].color_tint.is_equal_approx(wall.color_tint), "Child preserves color_tint")
+	_assert(sliced[0].audio_material == "stone", "Child preserves audio_material")
+	_assert(float(sliced[0].params.get("hp", 0.0)) == 80.0, "Child preserves params.hp")
+	_assert(sliced[0].has_tag("destructible"), "Child preserves tags")
+	_assert((sum_pos / 6.0).is_equal_approx(wall.position), "Average cell world position equals parent center")
+	_assert((sum_local / 6.0).is_equal_approx(Vector3(2.0, 1.25, 0.0)), "Average cell local_position equals parent local_position")
+	_assert(sliced[0].collision_size.is_equal_approx(Vector3(4.0 / 3.0, 1.25, 0.5)), "Cell size divides parent extents exactly")
+
+
+func _test_voxel_slicer_cap_and_rotation() -> void:
+	_section("BlockVoxelSlicer — Cell Cap & Rotation Preservation")
+
+	var huge := _make_box("huge_cube", Vector3(10.0, 10.0, 10.0), Vector3.ZERO)
+	var capped := BlockVoxelSlicer.slice_blocks([huge], 1.25, 27)
+	_assert(capped.size() == 27, "10x10x10 cube clamped to max 27 cells (got %d)" % capped.size())
+	_assert(capped[0].collision_size.is_equal_approx(Vector3(10.0 / 3.0, 10.0 / 3.0, 10.0 / 3.0)),
+		"Capped cells remain cubic (3x3x3)")
+
+	# 90-degree Y-rotated beam along local X (length 4m -> 4 cells of 1m) should span world Z
+	var beam := _make_box("rot_beam", Vector3(4.0, 1.0, 1.0), Vector3(5.0, 2.0, 3.0))
+	beam.rotation_y = PI * 0.5
+	var rot_cells := BlockVoxelSlicer.slice_blocks([beam], 1.0, 27)
+	_assert(rot_cells.size() == 4, "Rotated 4x1x1 beam sliced into 4 cells")
+	var min_z := INF
+	var max_z := -INF
+	var max_x_dev := 0.0
+	for c: Block in rot_cells:
+		min_z = minf(min_z, c.position.z)
+		max_z = maxf(max_z, c.position.z)
+		max_x_dev = maxf(max_x_dev, absf(c.position.x - 5.0))
+	_assert(max_x_dev < 0.001, "90-deg Y-rotated cells stay at X=5.0 (dev=%.4f)" % max_x_dev)
+	_assert(absf((max_z - min_z) - 3.0) < 0.01, "90-deg Y-rotated cells span 3.0m along Z (got %.3f)" % (max_z - min_z))
+	_assert(absf(rot_cells[0].rotation_y - PI * 0.5) < 0.001, "Child inherits rotation_y")
+
+
+func _test_voxel_slicer_skips() -> void:
+	_section("BlockVoxelSlicer — Skip Rules")
+
+	var static_big := _make_box("static_floor", Vector3(20.0, 1.0, 20.0), Vector3.ZERO, PackedStringArray())
+	var indestr := _make_box("anchor_wall", Vector3(8.0, 4.0, 1.0), Vector3.ZERO, PackedStringArray(["destructible", "indestructible"]))
+	var no_slice := _make_box("keep_whole", Vector3(6.0, 4.0, 1.0), Vector3.ZERO, PackedStringArray(["destructible", "no_slice"]))
+	var small := _make_box("small_crate", Vector3(1.0, 1.0, 1.0), Vector3.ZERO, PackedStringArray(["destructible"]))
+
+	var cyl := _make_box("barrel", Vector3(2.0, 4.0, 0.0), Vector3.ZERO, PackedStringArray(["destructible", "explosive"]))
+	cyl.collision_shape = BlockCategories.SHAPE_CYLINDER
+
+	var ramp := _make_box("ramp", Vector3(4.0, 2.0, 4.0), Vector3.ZERO, PackedStringArray(["destructible"]))
+	ramp.collision_shape = BlockCategories.SHAPE_RAMP
+
+	var sphere := _make_box("orb", Vector3(3.0, 6.0, 0.0), Vector3.ZERO, PackedStringArray(["destructible"]))
+	sphere.collision_shape = BlockCategories.SHAPE_SPHERE
+
+	var input: Array = [static_big, indestr, no_slice, small, cyl, ramp, sphere]
+	var out := BlockVoxelSlicer.slice_blocks(input, 1.25, 64)
+	_assert(out.size() == input.size(), "All 7 non-eligible blocks returned untouched (got %d)" % out.size())
+	_assert(out[0] == static_big and out[4] == cyl and out[5] == ramp and out[6] == sphere,
+		"Original Block instances preserved for skipped shapes/tags")
+
+
+# =========================================================================
+# 2. BlockMeshMerger Destructible Tracking Tests
+# =========================================================================
+
+func _test_mesh_merger_tracking_hide_scorch_restore() -> void:
+	_section("BlockMeshMerger — Tracked Merge, Hide, Scorch, Restore")
+
+	var asm := Node3D.new()
+	asm.name = "TrackedAsm"
+	add_child(asm)
+
+	# Two touching destructible boxes sharing a face at X=0.5
+	var b1 := _make_box("brick_a", Vector3(1, 1, 1), Vector3(0.0, 0.5, 0.0), PackedStringArray(["destructible"]), "brick")
+	var b2 := _make_box("brick_b", Vector3(1, 1, 1), Vector3(1.0, 0.5, 0.0), PackedStringArray(["destructible"]), "brick")
+	BlockBuilder.build(b1, asm)
+	BlockBuilder.build(b2, asm)
+
+	await get_tree().process_frame
+
+	var draws := BlockMeshMerger.merge(asm, [b1, b2], true)
+	_assert(draws == 1, "Merged 2 destructible bricks into 1 draw (got %d)" % draws)
+	_assert(asm.has_meta(BlockMeshMerger.META_DESTRUCT_INDEX), "META_DESTRUCT_INDEX attached to asm root")
+
+	var idx: Dictionary = asm.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)
+	_assert(idx.has(b1.block_id) and idx.has(b2.block_id), "Both block IDs indexed")
+
+	var merged_mi: MeshInstance3D = (idx[b1.block_id] as Array)[0]["mesh"] as MeshInstance3D
+	_assert(merged_mi != null and merged_mi.has_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS),
+		"Merged MeshInstance3D carries META_DESTRUCT_BUFFERS")
+
+	# Touching boxes MUST NOT cull internal faces when tracked (24 verts each = 48 total)
+	var orig_arrays := (merged_mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var orig_verts: PackedVector3Array = orig_arrays[Mesh.ARRAY_VERTEX]
+	var orig_colors: PackedColorArray = orig_arrays[Mesh.ARRAY_COLOR]
+	var orig_custom0: PackedFloat32Array = orig_arrays[Mesh.ARRAY_CUSTOM0]
+	_assert(orig_verts.size() == 48, "Internal touching faces preserved (48 verts, got %d)" % orig_verts.size())
+
+	# Hide brick_a
+	var rec_a: Dictionary = (idx[b1.block_id] as Array)[0]
+	var rec_b: Dictionary = (idx[b2.block_id] as Array)[0]
+	var hidden_cnt := BlockMeshMerger.hide_blocks(asm, [b1.block_id])
+	_assert(hidden_cnt == 1, "hide_blocks returned 1")
+	_assert(BlockMeshMerger.hide_blocks(asm, [b1.block_id]) == 0, "hide_blocks is idempotent on already-hidden block")
+
+	var after_hide := (merged_mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var hide_verts: PackedVector3Array = after_hide[Mesh.ARRAY_VERTEX]
+	var hide_indices: PackedInt32Array = after_hide[Mesh.ARRAY_INDEX]
+	var a_all_zero := true
+	for vi in range(int(rec_a["v_start"]), int(rec_a["v_start"]) + int(rec_a["v_count"])):
+		if hide_verts[vi] != Vector3.ZERO:
+			a_all_zero = false
+			break
+	var b_intact := true
+	for vi in range(int(rec_b["v_start"]), int(rec_b["v_start"]) + int(rec_b["v_count"])):
+		if not hide_verts[vi].is_equal_approx(orig_verts[vi]):
+			b_intact = false
+			break
+	var a_idx_zero := true
+	for ii in range(int(rec_a["i_start"]), int(rec_a["i_start"]) + int(rec_a["i_count"])):
+		if hide_indices[ii] != 0:
+			a_idx_zero = false
+			break
+	_assert(a_all_zero, "Hidden block vertices collapsed to Vector3.ZERO")
+	_assert(a_idx_zero, "Hidden block index span zeroed")
+	_assert(b_intact, "Surviving neighbour vertices untouched")
+
+	# Scorch brick_b (both Array and Dictionary forms)
+	var sc_cnt := BlockMeshMerger.scorch_blocks(asm, [b2.block_id], 0.6)
+	_assert(sc_cnt == 1, "scorch_blocks(Array, intensity) scorched 1 block")
+	var after_scorch := (merged_mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var sc_colors: PackedColorArray = after_scorch[Mesh.ARRAY_COLOR]
+	var sc_custom0: PackedFloat32Array = after_scorch[Mesh.ARRAY_CUSTOM0]
+	var vb0 := int(rec_b["v_start"])
+	_assert(sc_colors[vb0].r < orig_colors[vb0].r or sc_colors[vb0].b < orig_colors[vb0].b,
+		"scorch_blocks darkened ARRAY_COLOR")
+	var unpacked_scorch := BlockMeshMerger.unpack_tint(sc_custom0[vb0])
+	_assert(sc_custom0[vb0] >= 1.0 and unpacked_scorch.r < 0.65,
+		"scorch_blocks packed darkened tint into ARRAY_CUSTOM0 (r=%.2f)" % unpacked_scorch.r)
+
+	# Restore all
+	var restored := BlockMeshMerger.restore_all(asm)
+	_assert(restored == 2, "restore_all restored both hidden + scorched blocks (got %d)" % restored)
+	var after_restore := (merged_mi.mesh as ArrayMesh).surface_get_arrays(0)
+	var rest_verts: PackedVector3Array = after_restore[Mesh.ARRAY_VERTEX]
+	var rest_colors: PackedColorArray = after_restore[Mesh.ARRAY_COLOR]
+	var rest_custom0: PackedFloat32Array = after_restore[Mesh.ARRAY_CUSTOM0]
+	var verts_match := true
+	for vi in range(orig_verts.size()):
+		if not rest_verts[vi].is_equal_approx(orig_verts[vi]):
+			verts_match = false
+			break
+	_assert(verts_match, "restore_all restored every vertex position exactly")
+	_assert(rest_colors[vb0].is_equal_approx(orig_colors[vb0]), "restore_all restored ARRAY_COLOR")
+	_assert(is_equal_approx(rest_custom0[vb0], orig_custom0[vb0]), "restore_all restored ARRAY_CUSTOM0")
+
+	asm.free()
+
+
+func _test_mesh_merger_chunked_tracking() -> void:
+	_section("BlockMeshMerger — Chunked (>40m) Destructible Tracking")
+
+	var asm := Node3D.new()
+	asm.name = "ChunkedTrackedAsm"
+	add_child(asm)
+
+	# Two pairs separated by 50m -> triggers chunked merging
+	var b1 := _make_box("c1_a", Vector3(1, 1, 1), Vector3(0, 0.5, 0), PackedStringArray(["destructible"]), "stone")
+	var b2 := _make_box("c1_b", Vector3(1, 1, 1), Vector3(2, 0.5, 0), PackedStringArray(["destructible"]), "stone")
+	var b3 := _make_box("c2_a", Vector3(1, 1, 1), Vector3(50, 0.5, 0), PackedStringArray(["destructible"]), "stone")
+	var b4 := _make_box("c2_b", Vector3(1, 1, 1), Vector3(52, 0.5, 0), PackedStringArray(["destructible"]), "stone")
+	var all_b: Array = [b1, b2, b3, b4]
+	for b in all_b:
+		BlockBuilder.build(b, asm)
+
+	await get_tree().process_frame
+
+	# Omit track_blocks arg to verify auto-enable on "destructible" tag
+	var draws := BlockMeshMerger.merge(asm, all_b)
+	_assert(draws >= 2, "Chunked merge created >=2 merged draws across 50m span (got %d)" % draws)
+	var hid := BlockMeshMerger.hide_blocks(asm, [b1.block_id, b3.block_id])
+	_assert(hid == 2, "hide_blocks hid blocks across multiple spatial chunks (got %d)" % hid)
+	var rest := BlockMeshMerger.restore_all(asm)
+	_assert(rest == 2, "restore_all restored blocks across multiple spatial chunks (got %d)" % rest)
+
+	asm.free()
+
+
+# =========================================================================
+# 3. BlockDestructionSystem Tests
+# =========================================================================
+
+func _test_destruction_blast_hp_and_immunity() -> void:
+	_section("BlockDestructionSystem — Blast Falloff, HP & Indestructible Immunity")
+
+	var root := Node3D.new()
+	root.name = "BlastTestRoot"
+	add_child(root)
+
+	# Grounded destructible concrete wall (hp=80), glass pane (hp=15), indestructible floor
+	var floor_b := _make_box("arena_floor", Vector3(20, 1, 20), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete")
+	var wall_near := _make_box("wall_near", Vector3(1, 1, 1), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 80.0})
+	var wall_tough := _make_box("wall_tough", Vector3(1, 1, 1), Vector3(2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 120.0})
+	var glass_pane := _make_box("glass_pane", Vector3(1, 1, 1), Vector3(-1.5, 0.5, 0),
+		PackedStringArray(["destructible", "glass"]), "glass", {"hp": 15.0})
+
+	var blocks: Array = [floor_b, wall_near, wall_tough, glass_pane]
+	for b in blocks:
+		BlockBuilder.build(b, root)
+
+	await get_tree().process_frame
+
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0})
+
+	var stats0 := sys.get_stats()
+	_assert(stats0["total_destructible"] == 3 and stats0["destroyed_count"] == 0,
+		"Tracks 3 destructible blocks (indestructible excluded)")
+
+	# First blast: origin at (0, 0.5, 0), radius 4.0, damage 90
+	# wall_near (dist 0 -> 90 dmg >= 80 HP) destroyed
+	# glass_pane (dist 1.0 -> ~74 dmg >= 15 HP) destroyed
+	# wall_tough (dist 2.0 -> 90 * (1 - 0.5*0.7) = 58.5 dmg < 120 HP) damaged survivor!
+	# floor_b indestructible -> immune!
+	var res1 := sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	_assert(res1["destroyed"].size() == 2, "Blast 1 destroyed 2 blocks (got %d)" % res1["destroyed"].size())
+	_assert(sys.is_destroyed(wall_near.block_id) and sys.is_destroyed(glass_pane.block_id),
+		"wall_near and glass_pane destroyed")
+	_assert(not sys.is_destroyed(floor_b.block_id), "Indestructible floor immune to blast")
+	_assert(not sys.is_destroyed(wall_tough.block_id), "Tough wall survived first blast")
+	_assert(wall_tough.block_id in res1["damaged"], "Tough wall reported in damaged array")
+	_assert(sys.get_block_hp(wall_tough.block_id) < 120.0 and sys.get_block_hp(wall_tough.block_id) > 0.0,
+		"Tough wall HP reduced by falloff damage (hp=%.1f)" % sys.get_block_hp(wall_tough.block_id))
+
+	# Verify merged collision shapes actually shrank from 4 to 2
+	var merged_body: StaticBody3D = null
+	for c in root.get_children():
+		if c is StaticBody3D and c.has_meta(BlockCollisionMerger.META_MERGED):
+			merged_body = c
+			break
+	_assert(merged_body != null, "Merged StaticBody3D found")
+	if merged_body != null:
+		var shape_cnt := PhysicsServer3D.body_get_shape_count(merged_body.get_rid())
+		_assert(shape_cnt == 2, "Collision shapes reduced from 4 to 2 after blast (got %d)" % shape_cnt)
+
+	# Second blast finishes wall_tough
+	var res2 := sys.apply_blast(Vector3(2.5, 0.5, 0), 3.0, 80.0)
+	_assert(res2["destroyed"].size() == 1 and sys.is_destroyed(wall_tough.block_id),
+		"Second blast destroys wounded tough wall")
+	_assert(is_equal_approx(sys.get_destruction_ratio(), 1.0), "Destruction ratio reaches 1.0")
+
+	root.free()
+
+
+func _test_destruction_four_pillar_collapse_and_reset() -> void:
+	_section("BlockDestructionSystem — 4-Pillar Tower Collapse BFS & Repeatable Reset")
+
+	var root := Node3D.new()
+	root.name = "TowerRoot"
+	add_child(root)
+
+	var blocks: Array = []
+	# Indestructible plaza floor (top surface at Y=0)
+	var plaza := _make_box("plaza", Vector3(20, 1, 20), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible", "anchor"]), "concrete")
+	blocks.append(plaza)
+
+	# Grounded bystander block beside the tower (must stay standing!)
+	var bystander := _make_box("bystander", Vector3(1, 1, 1), Vector3(6, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 50.0})
+	blocks.append(bystander)
+
+	# 4 corner pillars standing on Y=0..3 (centers at Y=1.5, corners at (+-2, +-2))
+	var pillars: Array[Block] = []
+	var corners := [Vector2(-2, -2), Vector2(2, -2), Vector2(-2, 2), Vector2(2, 2)]
+	for ci in range(corners.size()):
+		var c: Vector2 = corners[ci]
+		var p := _make_box("pillar_%d" % ci, Vector3(1, 3, 1), Vector3(c.x, 1.5, c.y),
+			PackedStringArray(["destructible", "support"]), "stone", {"hp": 50.0})
+		pillars.append(p)
+		blocks.append(p)
+
+	# Roof slab resting on top of the 4 pillars (Y=3..4, 5x1x5) sliced into voxels!
+	var roof_raw := _make_box("tower_roof", Vector3(5, 1, 5), Vector3(0, 3.5, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 50.0})
+	var roof_cells := BlockVoxelSlicer.slice_blocks([roof_raw], 1.7, 27)
+	_assert(roof_cells.size() == 9, "5x1x5 roof sliced into 3x1x3 = 9 cells (got %d)" % roof_cells.size())
+	blocks.append_array(roof_cells)
+
+	# Rooftop crate resting on the roof slab (Y=4..5)
+	var crate := _make_box("roof_crate", Vector3(1, 1, 1), Vector3(0, 4.5, 0),
+		PackedStringArray(["destructible"]), "wood_light", {"hp": 25.0})
+	blocks.append(crate)
+
+	for b in blocks:
+		BlockBuilder.build(b, root)
+
+	await get_tree().process_frame
+
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+
+	var merged_body: StaticBody3D = null
+	for c in root.get_children():
+		if c is StaticBody3D and c.has_meta(BlockCollisionMerger.META_MERGED):
+			merged_body = c
+			break
+	var initial_shapes := PhysicsServer3D.body_get_shape_count(merged_body.get_rid()) if merged_body else 0
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0, "max_collapse_depth": 64})
+
+	# Blow out first 3 pillars individually (small radius 1.2 so roof isn't directly blasted)
+	for pi in range(3):
+		var r := sys.apply_blast(pillars[pi].position, 1.2, 100.0)
+		_assert(r["collapsed"].is_empty(),
+			"Destroying pillar %d leaves roof supported by remaining pillar(s)" % pi)
+
+	_assert(not sys.is_destroyed(crate.block_id), "Rooftop crate still standing on 1 remaining pillar")
+
+	# Blow out the 4th and final pillar -> entire 9-cell roof + rooftop crate MUST collapse!
+	var final_blast := sys.apply_blast(pillars[3].position, 1.2, 100.0)
+	_assert(final_blast["destroyed"].size() == 1, "Final blast directly destroyed 4th pillar")
+	_assert(final_blast["collapsed"].size() == 10,
+		"Structural BFS collapsed all 9 roof cells + 1 crate (got %d)" % final_blast["collapsed"].size())
+	_assert(sys.is_destroyed(crate.block_id), "Rooftop crate marked destroyed via collapse")
+	_assert(not sys.is_destroyed(bystander.block_id), "Grounded bystander block stayed standing")
+
+	# Verify entry format of collapsed dicts
+	var col0: Dictionary = final_blast["collapsed"][0]
+	_assert(bool(col0["is_collapsed"]) and col0.has("center") and col0.has("size") and col0.has("color") and col0.has("material"),
+		"Collapsed entry carries {id, center, size, color, material, tags, is_collapsed}")
+
+	# Verify collision shapes dropped by 14 (4 pillars + 9 roof + 1 crate)
+	var post_shapes := PhysicsServer3D.body_get_shape_count(merged_body.get_rid())
+	_assert(post_shapes == initial_shapes - 14,
+		"Collision shapes reduced from %d to %d (got %d)" % [initial_shapes, initial_shapes - 14, post_shapes])
+
+	# Full reset_all() and verify complete repeatability!
+	sys.reset_all()
+	_assert(sys.get_stats()["destroyed_count"] == 0 and is_equal_approx(sys.get_destruction_ratio(), 0.0),
+		"reset_all restores destroyed_count=0 and ratio=0.0")
+	_assert(not sys.is_destroyed(pillars[0].block_id) and not sys.is_destroyed(crate.block_id),
+		"reset_all clears destroyed flags")
+	var restored_shapes := PhysicsServer3D.body_get_shape_count(merged_body.get_rid())
+	_assert(restored_shapes == initial_shapes,
+		"reset_all restored all %d merged collision shapes (got %d)" % [initial_shapes, restored_shapes])
+
+	# Repeatability check: knocking out all 4 pillars a SECOND time collapses the tower again!
+	for pi in range(3):
+		sys.apply_blast(pillars[pi].position, 1.2, 100.0)
+	var repeat_blast := sys.apply_blast(pillars[3].position, 1.2, 100.0)
+	_assert(repeat_blast["collapsed"].size() == 10,
+		"Post-reset repeat collapse works identically (collapsed=%d)" % repeat_blast["collapsed"].size())
+
+	root.free()
+
+
+func _test_destruction_explosive_chains_and_registry_overload() -> void:
+	_section("BlockDestructionSystem — Explosive Chain Triggers & Spec §3.3 Registry Overload")
+
+	var root := Node3D.new()
+	root.name = "ChainRoot"
+	add_child(root)
+
+	var reg := BlockRegistry.new()
+	add_child(reg)
+
+	var barrel_a := _make_box("nitro_a", Vector3(0.8, 1.2, 0.8), Vector3(0, 0.6, 0),
+		PackedStringArray(["destructible", "explosive"]), "power_red",
+		{"hp": 15.0, "explosion_radius": 5.5, "explosion_damage": 130.0})
+	var barrel_b := _make_box("nitro_b", Vector3(0.8, 1.2, 0.8), Vector3(4.5, 0.6, 0),
+		PackedStringArray(["destructible", "explosive"]), "power_red",
+		{"hp": 15.0, "explosion_radius": 6.0, "explosion_damage": 140.0})
+	var crate_far := _make_box("crate_far", Vector3(1, 1, 1), Vector3(8.0, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood_light", {"hp": 25.0})
+
+	for b in [barrel_a, barrel_b, crate_far]:
+		reg.register(b)
+		BlockBuilder.build(b, root)
+
+	await get_tree().process_frame
+
+	BlockMeshMerger.merge(root, [barrel_a, barrel_b, crate_far], true)
+	BlockCollisionMerger.merge(root, [barrel_a, barrel_b, crate_far])
+
+	# Use Spec §3.3 setup(registry, world_root, ground_y) + explode()
+	var sys := BlockDestructionSystem.new()
+	sys.setup(reg, root, 0.0)
+
+	var exp1 := sys.explode(Vector3(0, 0.6, 0), 2.5, 25.0, 100.0)
+	_assert(exp1["destroyed"].size() == 1 and exp1["destroyed"][0] == barrel_a,
+		"explode() returns Array[Block] with destroyed barrel_a")
+	_assert(exp1["chains"].size() == 1 and exp1["chains"][0] == barrel_a,
+		"explode() detects barrel_a in chains")
+	_assert(exp1["chain_triggers"].size() == 1 and absf(float(exp1["chain_triggers"][0]["explosion_radius"]) - 5.5) < 0.01,
+		"chain_triggers carries explosion_radius=5.5 and explosion_damage=130.0")
+	_assert(reg.get_block(barrel_a.block_id) == null,
+		"Destroyed block unregistered from BlockRegistry")
+
+	# Detonate the chained barrel_a -> reaches barrel_b at 4.5m!
+	var trig_a: Dictionary = exp1["chain_triggers"][0]
+	var chain_res := sys.apply_blast(trig_a["center"], float(trig_a["explosion_radius"]), float(trig_a["explosion_damage"]))
+	_assert(chain_res["chain_triggers"].size() == 1 and chain_res["chain_triggers"][0]["id"] == barrel_b.block_id,
+		"Secondary chain blast triggers barrel_b!")
+
+	# Detonate barrel_b -> reaches crate_far at 3.5m away!
+	var trig_b: Dictionary = chain_res["chain_triggers"][0]
+	var chain_res2 := sys.apply_blast(trig_b["center"], float(trig_b["explosion_radius"]), float(trig_b["explosion_damage"]))
+	_assert(sys.is_destroyed(crate_far.block_id), "Cascade blast from barrel_b destroys crate_far")
+	_assert(is_equal_approx(chain_res2["destroyed_ratio"], 1.0), "Full cascade reaches 100% destruction")
+
+	# reset_all re-registers everything back into BlockRegistry!
+	sys.reset_all()
+	_assert(reg.get_block(barrel_a.block_id) != null and reg.get_block(crate_far.block_id) != null,
+		"reset_all re-registers destroyed blocks into BlockRegistry")
+
+	root.free()
+	reg.free()

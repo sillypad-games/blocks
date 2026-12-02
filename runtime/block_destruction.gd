@@ -1,0 +1,796 @@
+class_name BlockDestructionSystem
+extends RefCounted
+## Reusable, zero-dependency destructible-blocks & structural-collapse engine.
+##
+## Works with BlockVoxelSlicer, BlockMeshMerger (track_blocks=true), and
+## BlockCollisionMerger to support:
+##   - Radial blast damage with linear distance falloff and per-block HP
+##   - Indestructible / anchor immunity
+##   - In-place merged-mesh hole punching (BlockMeshMerger.hide_blocks) and
+##     blast-rim charring (BlockMeshMerger.scorch_blocks)
+##   - Merged collision shape removal (BlockCollisionMerger.remove_shapes_of)
+##   - Local bounded BFS structural collapse of unsupported floating fragments
+##   - Explosive chain-reaction trigger reporting for staggered detonation
+##   - Instant, repeatable full arena restore via reset_all()
+
+const DEFAULT_HP := 50.0
+const DEFAULT_SUPPORT_RADIUS := 28.0
+const DEFAULT_MAX_COLLAPSE_DEPTH := 256
+const DEFAULT_EXPLOSION_RADIUS := 5.5
+const DEFAULT_EXPLOSION_DAMAGE := 120.0
+const GROUND_ANCHOR_TOLERANCE := 0.35
+const ADJACENCY_TOLERANCE := 0.18
+const COLLAPSE_SEED_MARGIN := 1.6
+const SPATIAL_CELL_SIZE := 4.0
+
+var _world_root: Node3D = null
+var _registry: BlockRegistry = null
+var _ground_y: float = 0.0
+var _support_radius: float = DEFAULT_SUPPORT_RADIUS
+var _max_collapse_depth: int = DEFAULT_MAX_COLLAPSE_DEPTH
+var _default_hp: float = DEFAULT_HP
+var _anchor_checker: Callable = Callable()
+
+## block_id -> internal entry dictionary
+var _entries: Dictionary = {}
+## block_id -> current HP (float)
+var _hp: Dictionary = {}
+## block_id -> true for destroyed/collapsed blocks
+var _destroyed: Dictionary = {}
+## Total number of destructible blocks tracked
+var _destructible_total: int = 0
+## Vector3i cell -> Array[String] of block_ids overlapping that cell
+var _spatial_grid: Dictionary = {}
+## instance_id -> snapshot dict for merged StaticBody3D collision restore
+var _collision_snapshots: Dictionary = {}
+## Array[{node: Node3D, disabled_shapes: Array[CollisionShape3D]}] for unmerged nodes
+var _hidden_unmerged: Array[Dictionary] = []
+
+
+## Initialize the destruction system. Supports BOTH calling conventions:
+##   1. setup(world_root: Node3D, blocks: Array, config: Dictionary = {})
+##      config keys (all optional):
+##        "ground_y": float (default 0.0)
+##        "registry": BlockRegistry (default null)
+##        "support_radius": float (default 28.0)
+##        "max_collapse_depth": int (default 256)
+##        "default_hp": float (default 50.0)
+##        "anchor_checker": Callable(block: Block) -> bool
+##   2. setup(registry: BlockRegistry, world_root: Node3D, ground_y: float = 0.0,
+##            anchor_checker: Callable = Callable())
+func setup(
+	root_or_registry,
+	blocks_or_root,
+	config_or_ground_y = {},
+	anchor_checker: Callable = Callable()
+) -> void:
+	_clear_state()
+
+	var blocks_list: Array = []
+	if root_or_registry is BlockRegistry:
+		_registry = root_or_registry as BlockRegistry
+		_world_root = blocks_or_root as Node3D
+		if config_or_ground_y is Dictionary:
+			_apply_config(config_or_ground_y as Dictionary)
+		elif config_or_ground_y is float or config_or_ground_y is int:
+			_ground_y = float(config_or_ground_y)
+		if anchor_checker.is_valid():
+			_anchor_checker = anchor_checker
+		blocks_list = _registry.get_all_blocks()
+	else:
+		_world_root = root_or_registry as Node3D
+		if blocks_or_root is Array:
+			blocks_list = blocks_or_root as Array
+		if config_or_ground_y is Dictionary:
+			_apply_config(config_or_ground_y as Dictionary)
+		elif config_or_ground_y is float or config_or_ground_y is int:
+			_ground_y = float(config_or_ground_y)
+		if anchor_checker.is_valid():
+			_anchor_checker = anchor_checker
+
+	for item in blocks_list:
+		if not (item is Block):
+			continue
+		var block: Block = item as Block
+		if block.collision_shape == BlockCategories.SHAPE_NONE:
+			continue
+		block.ensure_id()
+		if _entries.has(block.block_id):
+			continue
+		_index_block(block)
+
+	_snapshot_merged_bodies()
+
+
+## Apply a radial blast at `world_pos` and return a rich result Dictionary with
+## Dictionary entries in `destroyed`, `collapsed`, and `chain_triggers`.
+## `opts` optional keys:
+##   "force": float (default 20.0)
+##   "max_collapse_depth": int (overrides config for this blast)
+##   "scorch_multiplier": float (default 1.45)
+func apply_blast(
+	world_pos: Vector3,
+	radius: float,
+	damage: float = 100.0,
+	opts: Dictionary = {}
+) -> Dictionary:
+	var force: float = float(opts.get("force", 20.0))
+	var collapse_cap: int = int(opts.get("max_collapse_depth", _max_collapse_depth))
+	var scorch_mult: float = float(opts.get("scorch_multiplier", 1.45))
+
+	var raw := _execute_blast(world_pos, radius, force, damage, collapse_cap, scorch_mult)
+
+	var destroyed_dicts: Array[Dictionary] = []
+	for b: Block in raw["destroyed_blocks"]:
+		destroyed_dicts.append(_format_block_result(_entries[b.block_id], false))
+
+	var collapsed_dicts: Array[Dictionary] = []
+	for b: Block in raw["collapsed_blocks"]:
+		collapsed_dicts.append(_format_block_result(_entries[b.block_id], true))
+
+	var chain_dicts: Array[Dictionary] = []
+	for b: Block in raw["chain_blocks"]:
+		var is_col: bool = raw["collapsed_set"].has(b.block_id)
+		chain_dicts.append(_format_block_result(_entries[b.block_id], is_col))
+
+	var ratio := get_destruction_ratio()
+	return {
+		"origin": world_pos,
+		"radius": radius,
+		"force": force,
+		"destroyed": destroyed_dicts,
+		"collapsed": collapsed_dicts,
+		"damaged": raw["damaged_ids"],
+		"scorched": raw["scorch_map"],
+		"chain_triggers": chain_dicts,
+		"total_removed": destroyed_dicts.size() + collapsed_dicts.size(),
+		"total_destroyed": _destroyed.size(),
+		"total_destructible": _destructible_total,
+		"destroyed_ratio": ratio,
+		"destruction_ratio": ratio,
+	}
+
+
+## Spec §3.3 blast method — runs the exact same engine as `apply_blast()` and
+## returns `Array[Block]` in `destroyed`, `collapsed`, and `chains` (plus
+## `chain_triggers` dicts for convenience).
+func explode(
+	origin: Vector3,
+	radius: float,
+	force: float = 20.0,
+	damage: float = 100.0
+) -> Dictionary:
+	var raw := _execute_blast(origin, radius, force, damage, _max_collapse_depth, 1.45)
+	var chain_dicts: Array[Dictionary] = []
+	for b: Block in raw["chain_blocks"]:
+		var is_col: bool = raw["collapsed_set"].has(b.block_id)
+		chain_dicts.append(_format_block_result(_entries[b.block_id], is_col))
+
+	var ratio := get_destruction_ratio()
+	return {
+		"origin": origin,
+		"radius": radius,
+		"force": force,
+		"destroyed": raw["destroyed_blocks"],
+		"collapsed": raw["collapsed_blocks"],
+		"damaged": raw["damaged_ids"],
+		"scorched": raw["scorch_map"],
+		"chains": raw["chain_blocks"],
+		"chain_triggers": chain_dicts,
+		"total_removed": (raw["destroyed_blocks"] as Array).size() + (raw["collapsed_blocks"] as Array).size(),
+		"total_destroyed": _destroyed.size(),
+		"total_destructible": _destructible_total,
+		"destroyed_ratio": ratio,
+		"destruction_ratio": ratio,
+	}
+
+
+## Restore all blocks to full HP, restore all merged mesh vertices/colors,
+## restore all merged collision shapes, unhide any unmerged nodes, and
+## re-register any unregistered blocks in BlockRegistry.
+func reset_all() -> void:
+	# 1. Restore HP and clear destroyed set
+	for bid: String in _entries:
+		var entry: Dictionary = _entries[bid]
+		_hp[bid] = float(entry["max_hp"])
+	var prev_destroyed: Array = _destroyed.keys()
+	_destroyed.clear()
+
+	# 2. Restore merged meshes (vertices, indices, colors, custom0)
+	if _world_root != null and is_instance_valid(_world_root):
+		BlockMeshMerger.restore_all(_world_root)
+
+	# 3. Restore merged collision StaticBody3D shapes from snapshots
+	for body_id in _collision_snapshots:
+		var snap: Dictionary = _collision_snapshots[body_id]
+		var body: StaticBody3D = snap.get("body") as StaticBody3D
+		if body == null or not is_instance_valid(body):
+			continue
+		var rid := body.get_rid()
+		PhysicsServer3D.body_clear_shapes(rid)
+		var shapes: Array = snap["held_shapes"]
+		var xforms: Array = snap["transforms"]
+		var count := mini(shapes.size(), xforms.size())
+		for i in range(count):
+			var sh: Shape3D = shapes[i] as Shape3D
+			if sh != null:
+				PhysicsServer3D.body_add_shape(rid, sh.get_rid(), xforms[i] as Transform3D, false)
+		body.set_meta(BlockCollisionMerger.META_SHAPE_IDS, (snap["ids"] as PackedStringArray).duplicate())
+		if bool(snap["has_surfaces"]):
+			body.set_meta(BlockCollisionMerger.META_SHAPE_SURFACES, (snap["surfaces"] as PackedStringArray).duplicate())
+		if bool(snap["has_placements"]):
+			body.set_meta(BlockCollisionMerger.META_SHAPE_PLACEMENTS, (snap["placements"] as PackedStringArray).duplicate())
+		if bool(snap["has_containers"]):
+			body.set_meta(BlockCollisionMerger.META_SHAPE_CONTAINERS, (snap["containers"] as PackedStringArray).duplicate())
+		body.set_meta("_held_shapes", shapes.duplicate())
+
+	# 4. Restore unmerged nodes that were hidden/disabled
+	for rec: Dictionary in _hidden_unmerged:
+		var n: Node3D = rec.get("node") as Node3D
+		if n != null and is_instance_valid(n):
+			n.visible = true
+		var disabled_list: Array = rec.get("disabled_shapes", [])
+		for cs in disabled_list:
+			if cs != null and is_instance_valid(cs):
+				(cs as CollisionShape3D).disabled = false
+	_hidden_unmerged.clear()
+
+	# 5. Re-register previously removed blocks in BlockRegistry if present
+	if _registry != null and is_instance_valid(_registry):
+		for bid_var in prev_destroyed:
+			var bid := str(bid_var)
+			if _entries.has(bid) and _registry.get_block(bid) == null:
+				var blk: Block = _entries[bid]["block"]
+				if blk != null:
+					_registry.register(blk)
+
+
+## Return summary destruction statistics.
+func get_stats() -> Dictionary:
+	return {
+		"destroyed_count": _destroyed.size(),
+		"total_destructible": _destructible_total,
+		"destroyed_ratio": get_destruction_ratio(),
+	}
+
+
+## Fraction of destructible blocks destroyed so far (0.0 .. 1.0).
+func get_destruction_ratio() -> float:
+	if _destructible_total <= 0:
+		return 0.0
+	return clampf(float(_destroyed.size()) / float(_destructible_total), 0.0, 1.0)
+
+
+## True if `block_id` has been destroyed or collapsed.
+func is_destroyed(block_id: String) -> bool:
+	return _destroyed.has(block_id)
+
+
+## Current HP for `block_id` (0.0 if destroyed or unknown).
+func get_block_hp(block_id: String) -> float:
+	if _destroyed.has(block_id):
+		return 0.0
+	return float(_hp.get(block_id, 0.0))
+
+
+## Return formatted metadata dict for a tracked block, or {} if unknown.
+func get_block_entry(block_id: String) -> Dictionary:
+	if not _entries.has(block_id):
+		return {}
+	return _format_block_result(_entries[block_id], false)
+
+
+# =========================================================================
+# Core Blast & Collapse Internals
+# =========================================================================
+
+func _execute_blast(
+	origin: Vector3,
+	radius: float,
+	_force: float,
+	damage: float,
+	collapse_cap: int,
+	scorch_mult: float
+) -> Dictionary:
+	var empty := {
+		"destroyed_blocks": [] as Array[Block],
+		"collapsed_blocks": [] as Array[Block],
+		"collapsed_set": {},
+		"damaged_ids": [] as Array[String],
+		"scorch_map": {},
+		"chain_blocks": [] as Array[Block],
+	}
+	if radius <= 0.001 or _entries.is_empty():
+		return empty
+
+	# Ensure any merged collision bodies added after setup() are snapshotted
+	# before we mutate them so reset_all() can always restore cleanly.
+	_snapshot_merged_bodies()
+
+	var outer_radius: float = radius * maxf(scorch_mult, 1.0)
+	var candidates: Array[String] = _query_sphere(origin, outer_radius)
+
+	var direct_destroyed: Array[Block] = []
+	var direct_ids: Array[String] = []
+	var damaged_ids: Array[String] = []
+	var scorch_map: Dictionary = {}
+
+	# 1. Damage & scorch pass
+	for bid: String in candidates:
+		if _destroyed.has(bid):
+			continue
+		var entry: Dictionary = _entries[bid]
+		if not bool(entry["destructible"]):
+			continue
+
+		var dist: float = _distance_to_aabb(origin, entry["aabb"] as AABB)
+		if dist <= radius:
+			var falloff: float = clampf(1.0 - (dist / radius) * 0.7, 0.25, 1.0)
+			var dmg: float = damage * falloff
+			var new_hp: float = float(_hp.get(bid, entry["max_hp"])) - dmg
+			_hp[bid] = new_hp
+			if new_hp <= 0.0:
+				_hp[bid] = 0.0
+				_destroyed[bid] = true
+				direct_destroyed.append(entry["block"] as Block)
+				direct_ids.append(bid)
+			else:
+				damaged_ids.append(bid)
+				var max_hp: float = maxf(float(entry["max_hp"]), 1.0)
+				var dmg_scorch: float = clampf(1.0 - (new_hp / max_hp), 0.25, 0.80)
+				scorch_map[bid] = maxf(float(scorch_map.get(bid, 0.0)), dmg_scorch)
+		elif dist <= outer_radius:
+			var rim_span: float = maxf(outer_radius - radius, 0.001)
+			var rim_amt: float = clampf(1.0 - (dist - radius) / rim_span, 0.15, 0.70)
+			scorch_map[bid] = maxf(float(scorch_map.get(bid, 0.0)), rim_amt)
+
+	# 2. Local bounded BFS structural collapse
+	var collapsed_blocks: Array[Block] = []
+	var collapsed_set: Dictionary = {}
+	if not direct_ids.is_empty() and collapse_cap > 0:
+		collapsed_blocks = _find_unsupported_blocks(direct_ids, origin, collapse_cap)
+		for cb: Block in collapsed_blocks:
+			_destroyed[cb.block_id] = true
+			_hp[cb.block_id] = 0.0
+			collapsed_set[cb.block_id] = true
+
+	# 3. Apply world mutations (mesh hide/scorch, collision removal, unmerged nodes, registry)
+	var all_removed_blocks: Array[Block] = []
+	all_removed_blocks.append_array(direct_destroyed)
+	all_removed_blocks.append_array(collapsed_blocks)
+
+	var all_removed_ids: Array[String] = []
+	var removed_set: Dictionary = {}
+	var chain_blocks: Array[Block] = []
+
+	for blk: Block in all_removed_blocks:
+		var bid: String = blk.block_id
+		all_removed_ids.append(bid)
+		removed_set[bid] = true
+		scorch_map.erase(bid)
+		if bool(_entries[bid]["explosive"]):
+			chain_blocks.append(blk)
+
+	if _world_root != null and is_instance_valid(_world_root):
+		if not all_removed_ids.is_empty():
+			BlockMeshMerger.hide_blocks(_world_root, all_removed_ids)
+			_remove_merged_collision_shapes(removed_set)
+			_hide_unmerged_block_nodes(all_removed_blocks)
+		if not scorch_map.is_empty():
+			BlockMeshMerger.scorch_blocks(_world_root, scorch_map)
+
+	if _registry != null and is_instance_valid(_registry):
+		for bid: String in all_removed_ids:
+			_registry.unregister(bid)
+
+	return {
+		"destroyed_blocks": direct_destroyed,
+		"collapsed_blocks": collapsed_blocks,
+		"collapsed_set": collapsed_set,
+		"damaged_ids": damaged_ids,
+		"scorch_map": scorch_map,
+		"chain_blocks": chain_blocks,
+	}
+
+
+## Local bounded BFS to find surviving destructible connected components that
+## lost their path to ground or any indestructible/anchor block.
+func _find_unsupported_blocks(
+	destroyed_ids: Array[String],
+	origin: Vector3,
+	max_collapse: int
+) -> Array[Block]:
+	# Gather surviving destructible neighbors near any newly destroyed block
+	var seed_set: Dictionary = {}
+	for did: String in destroyed_ids:
+		var d_entry: Dictionary = _entries[did]
+		var probe: AABB = (d_entry["aabb"] as AABB).grow(COLLAPSE_SEED_MARGIN)
+		for nid: String in _query_aabb(probe):
+			if _destroyed.has(nid) or seed_set.has(nid):
+				continue
+			var n_entry: Dictionary = _entries[nid]
+			if bool(n_entry["destructible"]):
+				seed_set[nid] = true
+
+	if seed_set.is_empty():
+		return []
+
+	var confirmed_anchored: Dictionary = {}  # block_id -> true
+	var confirmed_collapsed: Dictionary = {} # block_id -> true
+	var collapsed_blocks: Array[Block] = []
+
+	for seed_id: String in seed_set:
+		if confirmed_anchored.has(seed_id) or confirmed_collapsed.has(seed_id):
+			continue
+		if collapsed_blocks.size() >= max_collapse:
+			break
+
+		var queue: Array[String] = [seed_id]
+		var comp_visited: Dictionary = {seed_id: true}
+		var comp_ids: Array[String] = []
+		var is_anchored := false
+
+		while not queue.is_empty():
+			var cur_id: String = queue.pop_front()
+			comp_ids.append(cur_id)
+
+			if confirmed_anchored.has(cur_id) or _is_block_anchored(cur_id):
+				is_anchored = true
+				break
+
+			var cur_entry: Dictionary = _entries[cur_id]
+			var cur_center: Vector3 = cur_entry["center"]
+			if cur_center.distance_to(origin) > _support_radius or comp_ids.size() > max_collapse:
+				# Reached the local search boundary without losing support —
+				# treat as anchored so we never falsely collapse distant terrain.
+				is_anchored = true
+				break
+
+			var touch_box: AABB = (cur_entry["aabb"] as AABB).grow(ADJACENCY_TOLERANCE)
+			for nb_id: String in _query_aabb(touch_box):
+				if nb_id == cur_id or _destroyed.has(nb_id):
+					continue
+				var nb_entry: Dictionary = _entries[nb_id]
+				if not touch_box.intersects(nb_entry["aabb"] as AABB):
+					continue
+				if not bool(nb_entry["destructible"]):
+					# Touching a surviving indestructible/anchor/static block!
+					if bool(nb_entry["indestructible"]):
+						is_anchored = true
+						break
+					continue
+				if confirmed_anchored.has(nb_id):
+					is_anchored = true
+					break
+				if not comp_visited.has(nb_id):
+					comp_visited[nb_id] = true
+					queue.append(nb_id)
+
+			if is_anchored:
+				break
+
+		if is_anchored:
+			for cid: String in comp_ids:
+				confirmed_anchored[cid] = true
+		else:
+			for cid: String in comp_ids:
+				if confirmed_collapsed.has(cid):
+					continue
+				confirmed_collapsed[cid] = true
+				collapsed_blocks.append(_entries[cid]["block"] as Block)
+				if collapsed_blocks.size() >= max_collapse:
+					break
+
+	return collapsed_blocks
+
+
+func _is_block_anchored(block_id: String) -> bool:
+	var entry: Dictionary = _entries[block_id]
+	if bool(entry["grounded"]):
+		return true
+	var touch_box: AABB = (entry["aabb"] as AABB).grow(ADJACENCY_TOLERANCE)
+	for nb_id: String in _query_aabb(touch_box):
+		if nb_id == block_id or _destroyed.has(nb_id):
+			continue
+		var nb_entry: Dictionary = _entries[nb_id]
+		if bool(nb_entry["indestructible"]) and touch_box.intersects(nb_entry["aabb"] as AABB):
+			return true
+	return false
+
+
+# =========================================================================
+# Indexing, Spatial Grid, and Snapshots
+# =========================================================================
+
+func _clear_state() -> void:
+	_world_root = null
+	_registry = null
+	_ground_y = 0.0
+	_support_radius = DEFAULT_SUPPORT_RADIUS
+	_max_collapse_depth = DEFAULT_MAX_COLLAPSE_DEPTH
+	_default_hp = DEFAULT_HP
+	_anchor_checker = Callable()
+	_entries.clear()
+	_hp.clear()
+	_destroyed.clear()
+	_destructible_total = 0
+	_spatial_grid.clear()
+	_collision_snapshots.clear()
+	_hidden_unmerged.clear()
+
+
+func _apply_config(cfg: Dictionary) -> void:
+	if cfg.has("ground_y"):
+		_ground_y = float(cfg["ground_y"])
+	if cfg.has("registry") and cfg["registry"] is BlockRegistry:
+		_registry = cfg["registry"] as BlockRegistry
+	if cfg.has("support_radius"):
+		_support_radius = maxf(float(cfg["support_radius"]), 2.0)
+	if cfg.has("max_collapse_depth"):
+		_max_collapse_depth = maxi(int(cfg["max_collapse_depth"]), 0)
+	elif cfg.has("max_collapse_blocks"):
+		_max_collapse_depth = maxi(int(cfg["max_collapse_blocks"]), 0)
+	if cfg.has("default_hp"):
+		_default_hp = maxf(float(cfg["default_hp"]), 1.0)
+	if cfg.has("anchor_checker") and cfg["anchor_checker"] is Callable:
+		_anchor_checker = cfg["anchor_checker"] as Callable
+
+
+func _index_block(block: Block) -> void:
+	var bounds := _compute_world_bounds(block)
+	var aabb: AABB = bounds["aabb"]
+	var is_indestr_tag: bool = block.has_tag("indestructible") or block.has_tag("anchor")
+	var is_destructible: bool = (
+		not is_indestr_tag
+		and (
+			block.has_tag("destructible")
+			or block.has_tag("explosive")
+			or block.interaction == BlockCategories.INTERACT_DESTRUCTIBLE
+		)
+	)
+	var is_solid_anchor: bool = (
+		is_indestr_tag
+		or block.category == BlockCategories.TERRAIN
+		or (not is_destructible and block.interaction != BlockCategories.INTERACT_NONE and block.interaction != BlockCategories.INTERACT_TRIGGER)
+	)
+	var is_explosive: bool = block.has_tag("explosive")
+	var is_grounded: bool = (
+		block.has_tag("anchor")
+		or block.category == BlockCategories.TERRAIN
+		or aabb.position.y <= _ground_y + GROUND_ANCHOR_TOLERANCE
+	)
+	if not is_grounded and _anchor_checker.is_valid():
+		is_grounded = bool(_anchor_checker.call(block))
+
+	var max_hp: float = _resolve_block_hp(block)
+	var base_color: Color = BlockMaterials.get_color(block.material_id)
+	var final_color := Color(
+		base_color.r * block.color_tint.r,
+		base_color.g * block.color_tint.g,
+		base_color.b * block.color_tint.b,
+		base_color.a * block.color_tint.a
+	)
+
+	var exp_radius: float = float(block.params.get("explosion_radius", block.params.get("blast_radius", DEFAULT_EXPLOSION_RADIUS)))
+	var exp_damage: float = float(block.params.get("explosion_damage", block.params.get("blast_damage", DEFAULT_EXPLOSION_DAMAGE)))
+
+	var entry := {
+		"id": block.block_id,
+		"block": block,
+		"center": bounds["center"],
+		"size": bounds["size"],
+		"aabb": aabb,
+		"material": block.material_id,
+		"color": final_color,
+		"tags": block.tags.duplicate(),
+		"destructible": is_destructible,
+		"indestructible": is_solid_anchor,
+		"explosive": is_explosive,
+		"grounded": is_grounded,
+		"max_hp": max_hp,
+		"explosion_radius": exp_radius,
+		"explosion_damage": exp_damage,
+	}
+
+	_entries[block.block_id] = entry
+	_hp[block.block_id] = max_hp
+	if is_destructible:
+		_destructible_total += 1
+
+	_grid_insert(block.block_id, aabb)
+
+
+func _resolve_block_hp(block: Block) -> float:
+	if block.params.has("hp"):
+		return maxf(float(block.params["hp"]), 1.0)
+	if block.has_tag("glass") or block.material_id == "glass":
+		return 15.0
+	if block.has_tag("explosive"):
+		return 15.0
+	if block.material_id in ["wood", "wood_light", "wood_dark", "wood_plank"]:
+		return 35.0
+	if block.material_id in ["stone", "concrete", "brick", "keep_stone"]:
+		return 65.0
+	return _default_hp
+
+
+func _compute_world_bounds(block: Block) -> Dictionary:
+	var dims: Vector3
+	var s: Vector3 = block.collision_size
+	match block.collision_shape:
+		BlockCategories.SHAPE_CYLINDER, BlockCategories.SHAPE_CAPSULE, BlockCategories.SHAPE_SPHERE, BlockCategories.SHAPE_CONE, BlockCategories.SHAPE_DOME, BlockCategories.SHAPE_ROCK:
+			var h: float = s.y if s.y > 0.001 else s.x * 2.0
+			dims = Vector3(s.x * 2.0, h, s.x * 2.0) * block.scale_factor
+		BlockCategories.SHAPE_TORUS, BlockCategories.SHAPE_ARCH:
+			var ring_h: float = maxf((s.y - s.x) * 2.0, 0.5)
+			dims = Vector3(s.y * 2.0, ring_h, s.y * 2.0) * block.scale_factor
+		_:
+			dims = s * block.scale_factor
+
+	var center: Vector3
+	var rot_basis: Basis
+	if block.node != null and is_instance_valid(block.node) and block.node.is_inside_tree():
+		var gt: Transform3D = block.node.global_transform
+		center = gt * block.collision_offset
+		rot_basis = gt.basis.orthonormalized()
+	else:
+		rot_basis = Basis.from_euler(Vector3(block.rotation_x, block.rotation_y, block.rotation_z))
+		var local_center: Vector3 = block.position + rot_basis * (block.collision_offset * block.scale_factor)
+		if _world_root != null and is_instance_valid(_world_root) and _world_root.is_inside_tree():
+			center = _world_root.global_transform * local_center
+			rot_basis = (_world_root.global_transform.basis * rot_basis).orthonormalized()
+		else:
+			center = local_center
+
+	var half: Vector3 = dims * 0.5
+	var wx: float = absf(rot_basis.x.x) * half.x + absf(rot_basis.y.x) * half.y + absf(rot_basis.z.x) * half.z
+	var wy: float = absf(rot_basis.x.y) * half.x + absf(rot_basis.y.y) * half.y + absf(rot_basis.z.y) * half.z
+	var wz: float = absf(rot_basis.x.z) * half.x + absf(rot_basis.y.z) * half.y + absf(rot_basis.z.z) * half.z
+	var half_ext := Vector3(wx, wy, wz)
+	return {
+		"center": center,
+		"size": dims,
+		"aabb": AABB(center - half_ext, half_ext * 2.0),
+	}
+
+
+func _grid_insert(block_id: String, box: AABB) -> void:
+	var min_c := _cell_of(box.position)
+	var max_c := _cell_of(box.end)
+	for cx in range(min_c.x, max_c.x + 1):
+		for cy in range(min_c.y, max_c.y + 1):
+			for cz in range(min_c.z, max_c.z + 1):
+				var key := Vector3i(cx, cy, cz)
+				if not _spatial_grid.has(key):
+					_spatial_grid[key] = []
+				(_spatial_grid[key] as Array).append(block_id)
+
+
+func _query_sphere(origin: Vector3, radius: float) -> Array[String]:
+	var r_vec := Vector3(radius, radius, radius)
+	return _query_aabb(AABB(origin - r_vec, r_vec * 2.0))
+
+
+func _query_aabb(box: AABB) -> Array[String]:
+	var seen: Dictionary = {}
+	var out: Array[String] = []
+	var min_c := _cell_of(box.position)
+	var max_c := _cell_of(box.end)
+	for cx in range(min_c.x, max_c.x + 1):
+		for cy in range(min_c.y, max_c.y + 1):
+			for cz in range(min_c.z, max_c.z + 1):
+				var key := Vector3i(cx, cy, cz)
+				if not _spatial_grid.has(key):
+					continue
+				var bucket: Array = _spatial_grid[key]
+				for bid: String in bucket:
+					if not seen.has(bid):
+						seen[bid] = true
+						out.append(bid)
+	return out
+
+
+func _cell_of(p: Vector3) -> Vector3i:
+	return Vector3i(
+		int(floorf(p.x / SPATIAL_CELL_SIZE)),
+		int(floorf(p.y / SPATIAL_CELL_SIZE)),
+		int(floorf(p.z / SPATIAL_CELL_SIZE))
+	)
+
+
+static func _distance_to_aabb(point: Vector3, box: AABB) -> float:
+	var pmin: Vector3 = box.position
+	var pmax: Vector3 = box.end
+	var clamped := Vector3(
+		clampf(point.x, pmin.x, pmax.x),
+		clampf(point.y, pmin.y, pmax.y),
+		clampf(point.z, pmin.z, pmax.z)
+	)
+	return point.distance_to(clamped)
+
+
+func _format_block_result(entry: Dictionary, is_collapsed: bool) -> Dictionary:
+	return {
+		"id": entry["id"],
+		"center": entry["center"],
+		"size": entry["size"],
+		"color": entry["color"],
+		"material": entry["material"],
+		"tags": entry["tags"],
+		"is_collapsed": is_collapsed,
+		"block": entry["block"],
+		"explosion_radius": entry["explosion_radius"],
+		"explosion_damage": entry["explosion_damage"],
+	}
+
+
+func _snapshot_merged_bodies() -> void:
+	if _world_root == null or not is_instance_valid(_world_root):
+		return
+	var stack: Array[Node] = [_world_root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is StaticBody3D and n.has_meta(BlockCollisionMerger.META_MERGED):
+			var iid: int = n.get_instance_id()
+			if not _collision_snapshots.has(iid):
+				var body := n as StaticBody3D
+				var rid := body.get_rid()
+				var ids: PackedStringArray = body.get_meta(BlockCollisionMerger.META_SHAPE_IDS, PackedStringArray()).duplicate()
+				var held: Array = body.get_meta("_held_shapes", []).duplicate()
+				var xforms: Array[Transform3D] = []
+				var shape_count := PhysicsServer3D.body_get_shape_count(rid)
+				for i in range(mini(ids.size(), shape_count)):
+					xforms.append(PhysicsServer3D.body_get_shape_transform(rid, i))
+				var has_surfaces := body.has_meta(BlockCollisionMerger.META_SHAPE_SURFACES)
+				var has_placements := body.has_meta(BlockCollisionMerger.META_SHAPE_PLACEMENTS)
+				var has_containers := body.has_meta(BlockCollisionMerger.META_SHAPE_CONTAINERS)
+				_collision_snapshots[iid] = {
+					"body": body,
+					"ids": ids,
+					"has_surfaces": has_surfaces,
+					"surfaces": (body.get_meta(BlockCollisionMerger.META_SHAPE_SURFACES) as PackedStringArray).duplicate() if has_surfaces else PackedStringArray(),
+					"has_placements": has_placements,
+					"placements": (body.get_meta(BlockCollisionMerger.META_SHAPE_PLACEMENTS) as PackedStringArray).duplicate() if has_placements else PackedStringArray(),
+					"has_containers": has_containers,
+					"containers": (body.get_meta(BlockCollisionMerger.META_SHAPE_CONTAINERS) as PackedStringArray).duplicate() if has_containers else PackedStringArray(),
+					"held_shapes": held,
+					"transforms": xforms,
+				}
+		for child in n.get_children():
+			stack.append(child)
+
+
+func _remove_merged_collision_shapes(removed_set: Dictionary) -> void:
+	if removed_set.is_empty() or _world_root == null or not is_instance_valid(_world_root):
+		return
+	var stack: Array[Node] = [_world_root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is StaticBody3D and n.has_meta(BlockCollisionMerger.META_MERGED):
+			BlockCollisionMerger.remove_shapes_of(n as StaticBody3D, removed_set)
+		for child in n.get_children():
+			stack.append(child)
+
+
+func _hide_unmerged_block_nodes(blocks: Array[Block]) -> void:
+	for blk: Block in blocks:
+		if blk.node == null or not is_instance_valid(blk.node):
+			continue
+		var node: Node3D = blk.node
+		var disabled_shapes: Array[CollisionShape3D] = []
+		var stack: Array[Node] = [node]
+		while not stack.is_empty():
+			var cur: Node = stack.pop_back()
+			if cur is CollisionShape3D:
+				var cs := cur as CollisionShape3D
+				if not cs.disabled:
+					cs.disabled = true
+					disabled_shapes.append(cs)
+			for ch in cur.get_children():
+				stack.append(ch)
+		if node.visible or not disabled_shapes.is_empty():
+			node.visible = false
+			_hidden_unmerged.append({
+				"node": node,
+				"disabled_shapes": disabled_shapes,
+			})
