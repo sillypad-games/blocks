@@ -423,7 +423,7 @@ func _test_destruction_four_pillar_collapse_and_reset() -> void:
 	var initial_shapes := PhysicsServer3D.body_get_shape_count(merged_body.get_rid()) if merged_body else 0
 
 	var sys := BlockDestructionSystem.new()
-	sys.setup(root, blocks, {"ground_y": 0.0, "max_collapse_depth": 64})
+	sys.setup(root, blocks, {"ground_y": 0.0, "max_collapse_depth": 64, "use_structural_fea": false})
 
 	# Blow out first 3 pillars individually (small radius 1.2 so roof isn't directly blasted)
 	for pi in range(3):

@@ -22,13 +22,15 @@ rsync -a \
 
 "$GODOT" --headless --path "$TMP_PROJ" --import --quit >/dev/null 2>&1 || true
 
-echo "=== 1/5: Standalone Zero-Dep Smoke ==="
+echo "=== 1/6: Standalone Zero-Dep Smoke ==="
 "$GODOT" --headless --path "$TMP_PROJ" --script res://run_standalone.gd
-echo "=== 2/5: Core Blocks Suite ==="
+echo "=== 2/6: Core Blocks Suite ==="
 "$GODOT" --headless --path "$TMP_PROJ" --script res://addons/blocks/tests/run_tests.gd
-echo "=== 3/5: Collision Merger Suite ==="
+echo "=== 3/6: Collision Merger Suite ==="
 "$GODOT" --headless --path "$TMP_PROJ" --script res://addons/blocks/tests/run_collision_merger_tests.gd
-echo "=== 4/5: Mesh Merger Suite ==="
+echo "=== 4/6: Mesh Merger Suite ==="
 "$GODOT" --headless --path "$TMP_PROJ" --script res://addons/blocks/tests/run_mesh_merger_tests.gd
-echo "=== 5/5: Destruction Engine Suite ==="
+echo "=== 5/6: Destruction Engine Suite ==="
 "$GODOT" --headless --path "$TMP_PROJ" --script res://addons/blocks/tests/run_destruction_tests.gd
+echo "=== 6/6: Structural FEA & Dynamic Chunks Suite ==="
+"$GODOT" --headless --path "$TMP_PROJ" --script res://addons/blocks/tests/run_structural_fea_tests.gd

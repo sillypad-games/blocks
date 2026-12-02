@@ -1063,10 +1063,13 @@ static func _register_tracked_mesh(
 		"material": am.surface_get_material(0),
 		"hidden_blocks": {},
 		"scorch_levels": {},
+		"tint_overlay": {},
+		"spans": {},
 	}
 	merged_inst.set_meta(META_DESTRUCT_BUFFERS, [surf_buf])
 
 	var index: Dictionary = asm_root.get_meta(META_DESTRUCT_INDEX, {})
+	var spans_map: Dictionary = surf_buf["spans"]
 	var v_cursor := 0
 	var i_cursor := 0
 	for k in range(span_counts.size()):
@@ -1086,6 +1089,9 @@ static func _register_tracked_mesh(
 				"i_count": i_cnt,
 				"center": ctr,
 			})
+			if not spans_map.has(bid):
+				spans_map[bid] = []
+			(spans_map[bid] as Array).append({"v_start": v_cursor, "v_count": v_cnt})
 		v_cursor += v_cnt
 		if use_exact_idx_spans:
 			i_cursor += i_cnt
@@ -1220,6 +1226,12 @@ static func scorch_blocks(root: Node, targets, intensity: float = 0.5) -> int:
 				levels[bid] = amt
 				scorched_set[bid] = true
 
+				# If a live tint overlay (e.g. Stress Vision) is active on this block,
+				# keep the scorch recorded so clear_tint_overlay() restores it later,
+				# without overwriting the active overlay visual right now.
+				if (buf.get("tint_overlay", {}) as Dictionary).has(bid):
+					continue
+
 				var colors: PackedColorArray = buf["colors"]
 				var orig_colors: PackedColorArray = buf["orig_colors"]
 				var custom0: PackedFloat32Array = buf["custom0"]
@@ -1251,9 +1263,148 @@ static func scorch_blocks(root: Node, targets, intensity: float = 0.5) -> int:
 	return scorched_set.size()
 
 
-## Instantly restore all hidden and scorched blocks across all tracked merged
-## meshes under `root` back to their original vertex/index/color/custom0 buffers.
-## Returns total number of unique hidden/scorched blocks restored.
+## Apply a temporary per-block vertex tint overlay (e.g. live Stress Vision
+## heatmap) in-place across tracked merged meshes under `root`.
+## `block_colors`: Dictionary mapping `block_id: String -> Color`.
+## Preserves `orig_colors`, `orig_custom0`, and active `scorch_levels` so
+## `clear_tint_overlay(root)` cleanly restores original appearance + scorch.
+## Returns number of blocks tinted.
+static func tint_blocks(root: Node, block_colors: Dictionary) -> int:
+	if root == null or block_colors.is_empty():
+		return 0
+
+	var indices := _collect_destruct_indices(root)
+	if indices.is_empty():
+		return 0
+
+	var dirty_surfaces: Dictionary = {}
+	var tinted_set: Dictionary = {}
+
+	for bid_var in block_colors:
+		var bid := str(bid_var)
+		if bid.is_empty():
+			continue
+		var col_val = block_colors[bid_var]
+		if not (col_val is Color):
+			continue
+		var tint_col: Color = col_val as Color
+		var packed: float = pack_tint(tint_col)
+
+		for index: Dictionary in indices:
+			if not index.has(bid):
+				continue
+			var entries: Array = index[bid]
+			for rec: Dictionary in entries:
+				var mi: MeshInstance3D = rec.get("mesh") as MeshInstance3D
+				if mi == null or not is_instance_valid(mi) or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var buf: Dictionary = bufs[s_idx]
+				if (buf["hidden_blocks"] as Dictionary).has(bid):
+					continue
+
+				var overlay_map: Dictionary = buf.get("tint_overlay", {})
+				overlay_map[bid] = tint_col
+				buf["tint_overlay"] = overlay_map
+				tinted_set[bid] = true
+
+				var colors: PackedColorArray = buf["colors"]
+				var orig_colors: PackedColorArray = buf["orig_colors"]
+				var custom0: PackedFloat32Array = buf["custom0"]
+
+				var v_start: int = int(rec["v_start"])
+				var v_end: int = mini(v_start + int(rec["v_count"]), colors.size())
+				for vi in range(v_start, v_end):
+					var oc: Color = orig_colors[vi]
+					colors[vi] = Color(tint_col.r, tint_col.g, tint_col.b, oc.a)
+					if vi < custom0.size():
+						custom0[vi] = packed
+				buf["colors"] = colors
+				buf["custom0"] = custom0
+
+				var dkey := "%d:%d" % [mi.get_instance_id(), s_idx]
+				dirty_surfaces[dkey] = {"mesh": mi, "surface": s_idx, "buf": buf}
+
+	for dkey: String in dirty_surfaces:
+		var item: Dictionary = dirty_surfaces[dkey]
+		_commit_surface_buffer(item["mesh"], int(item["surface"]), item["buf"])
+
+	return tinted_set.size()
+
+
+## Clear any active per-block tint overlay applied by `tint_blocks()`, cleanly
+## restoring each block's original vertex colors/CUSTOM0 plus any active scorch
+## marks (and keeping hidden blocks hidden). Returns number of blocks cleared.
+static func clear_tint_overlay(root: Node) -> int:
+	if root == null:
+		return 0
+
+	var cleared_ids: Dictionary = {}
+	var char_tint := Color(0.10, 0.08, 0.07, 1.0)
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D and n.has_meta(META_DESTRUCT_BUFFERS):
+			var mi := n as MeshInstance3D
+			var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+			for s_idx in range(bufs.size()):
+				var buf: Dictionary = bufs[s_idx]
+				var overlay_map: Dictionary = buf.get("tint_overlay", {})
+				if overlay_map.is_empty():
+					continue
+				var hidden_map: Dictionary = buf["hidden_blocks"]
+				var scorch_map: Dictionary = buf["scorch_levels"]
+				var spans_map: Dictionary = buf.get("spans", {})
+				var colors: PackedColorArray = buf["colors"]
+				var orig_colors: PackedColorArray = buf["orig_colors"]
+				var custom0: PackedFloat32Array = buf["custom0"]
+				var orig_custom0: PackedFloat32Array = buf["orig_custom0"]
+
+				for bid_var in overlay_map.keys():
+					var bid := str(bid_var)
+					cleared_ids[bid] = true
+					if hidden_map.has(bid):
+						continue
+					var span_list: Array = spans_map.get(bid, [])
+					var has_scorch: bool = scorch_map.has(bid)
+					var amt: float = float(scorch_map.get(bid, 0.0))
+					for sp: Dictionary in span_list:
+						var v_start: int = int(sp["v_start"])
+						var v_end: int = mini(v_start + int(sp["v_count"]), colors.size())
+						if has_scorch:
+							for vi in range(v_start, v_end):
+								var oc: Color = orig_colors[vi]
+								colors[vi] = Color(
+									lerpf(oc.r, 0.06, amt),
+									lerpf(oc.g, 0.05, amt),
+									lerpf(oc.b, 0.04, amt),
+									oc.a
+								)
+								if vi < custom0.size() and vi < orig_custom0.size():
+									var base_t: Color = unpack_tint(orig_custom0[vi])
+									custom0[vi] = pack_tint(base_t.lerp(char_tint, amt))
+						else:
+							for vi in range(v_start, v_end):
+								colors[vi] = orig_colors[vi]
+								if vi < custom0.size() and vi < orig_custom0.size():
+									custom0[vi] = orig_custom0[vi]
+
+				buf["colors"] = colors
+				buf["custom0"] = custom0
+				overlay_map.clear()
+				_commit_surface_buffer(mi, s_idx, buf)
+		for child in n.get_children():
+			stack.append(child)
+
+	return cleared_ids.size()
+
+
+## Instantly restore all hidden, scorched, and overlaid blocks across all tracked
+## merged meshes under `root` back to their original vertex/index/color/custom0 buffers.
+## Returns total number of unique modified blocks restored.
 static func restore_all(root: Node) -> int:
 	if root == null:
 		return 0
@@ -1269,11 +1420,14 @@ static func restore_all(root: Node) -> int:
 				var buf: Dictionary = bufs[s_idx]
 				var hidden_map: Dictionary = buf["hidden_blocks"]
 				var scorch_map: Dictionary = buf["scorch_levels"]
-				if hidden_map.is_empty() and scorch_map.is_empty():
+				var overlay_map: Dictionary = buf.get("tint_overlay", {})
+				if hidden_map.is_empty() and scorch_map.is_empty() and overlay_map.is_empty():
 					continue
 				for bid in hidden_map:
 					restored_ids[bid] = true
 				for bid in scorch_map:
+					restored_ids[bid] = true
+				for bid in overlay_map:
 					restored_ids[bid] = true
 				buf["vertices"] = (buf["orig_vertices"] as PackedVector3Array).duplicate()
 				buf["indices"] = (buf["orig_indices"] as PackedInt32Array).duplicate()
@@ -1281,6 +1435,7 @@ static func restore_all(root: Node) -> int:
 				buf["custom0"] = (buf["orig_custom0"] as PackedFloat32Array).duplicate()
 				hidden_map.clear()
 				scorch_map.clear()
+				overlay_map.clear()
 				_commit_surface_buffer(mi, s_idx, buf)
 		for child in n.get_children():
 			stack.append(child)

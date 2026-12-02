@@ -30,6 +30,12 @@ var _support_radius: float = DEFAULT_SUPPORT_RADIUS
 var _max_collapse_depth: int = DEFAULT_MAX_COLLAPSE_DEPTH
 var _default_hp: float = DEFAULT_HP
 var _anchor_checker: Callable = Callable()
+var _use_structural_fea: bool = true
+var _defer_fracture_waves: bool = false
+var _max_fracture_waves: int = BlockStructuralSolver.DEFAULT_MAX_WAVES
+var _fea_config: Dictionary = {}
+var _structural_solver: BlockStructuralSolver = null
+var _stress_overlay_enabled: bool = false
 
 ## block_id -> internal entry dictionary
 var _entries: Dictionary = {}
@@ -101,6 +107,10 @@ func setup(
 
 	_snapshot_merged_bodies()
 
+	if _use_structural_fea:
+		_structural_solver = BlockStructuralSolver.new()
+		_structural_solver.setup(_entries, _ground_y, _fea_config)
+
 
 ## Apply a radial blast at `world_pos` and return a rich result Dictionary with
 ## Dictionary entries in `destroyed`, `collapsed`, and `chain_triggers`.
@@ -143,6 +153,9 @@ func apply_blast(
 		"damaged": raw["damaged_ids"],
 		"scorched": raw["scorch_map"],
 		"chain_triggers": chain_dicts,
+		"immediate_islands": raw["immediate_islands"],
+		"fracture_waves": raw["fracture_waves"],
+		"stress_map": raw["stress_map"],
 		"total_removed": destroyed_dicts.size() + collapsed_dicts.size(),
 		"total_destroyed": _destroyed.size(),
 		"total_destructible": _destructible_total,
@@ -153,7 +166,7 @@ func apply_blast(
 
 ## Spec §3.3 blast method — runs the exact same engine as `apply_blast()` and
 ## returns `Array[Block]` in `destroyed`, `collapsed`, and `chains` (plus
-## `chain_triggers` dicts for convenience).
+## `chain_triggers` dicts, `immediate_islands`, `fracture_waves`, `stress_map`).
 func explode(
 	origin: Vector3,
 	radius: float,
@@ -177,6 +190,9 @@ func explode(
 		"scorched": raw["scorch_map"],
 		"chains": raw["chain_blocks"],
 		"chain_triggers": chain_dicts,
+		"immediate_islands": raw["immediate_islands"],
+		"fracture_waves": raw["fracture_waves"],
+		"stress_map": raw["stress_map"],
 		"total_removed": (raw["destroyed_blocks"] as Array).size() + (raw["collapsed_blocks"] as Array).size(),
 		"total_destroyed": _destroyed.size(),
 		"total_destructible": _destructible_total,
@@ -185,16 +201,136 @@ func explode(
 	}
 
 
+## Commit a deferred progressive fracture wave previously returned in
+## `apply_blast()["fracture_waves"]` (when `defer_fracture_waves == true`).
+## Hides wave island blocks from merged meshes, removes their merged collision
+## shapes, updates destruction stats, and returns surviving filtered islands.
+func commit_fracture_wave(wave: Dictionary) -> Dictionary:
+	var raw_islands: Array = wave.get("detached_islands", [])
+	var committed_ids: Array[String] = []
+	var committed_blocks_objs: Array[Block] = []
+	var committed_dicts: Array[Dictionary] = []
+	var removed_set: Dictionary = {}
+	var chain_triggers: Array[Dictionary] = []
+	var live_islands: Array[Dictionary] = []
+
+	for isl_var in raw_islands:
+		if not (isl_var is Dictionary):
+			continue
+		var isl: Dictionary = isl_var as Dictionary
+		var filt_ids: Array[String] = []
+		var filt_blocks: Array[Dictionary] = []
+		for b_var in isl.get("blocks", []):
+			if not (b_var is Dictionary):
+				continue
+			var bdict: Dictionary = b_var as Dictionary
+			var bid: String = str(bdict.get("id", ""))
+			if bid.is_empty() or _destroyed.has(bid) or not _entries.has(bid):
+				continue
+			_destroyed[bid] = true
+			_hp[bid] = 0.0
+			removed_set[bid] = true
+			committed_ids.append(bid)
+			filt_ids.append(bid)
+			filt_blocks.append(bdict)
+			var entry: Dictionary = _entries[bid]
+			var fmt := _format_block_result(entry, true)
+			committed_dicts.append(fmt)
+			if entry["block"] != null:
+				committed_blocks_objs.append(entry["block"] as Block)
+			if bool(entry["explosive"]):
+				chain_triggers.append(fmt)
+
+		if not filt_ids.is_empty():
+			var live_isl := isl.duplicate()
+			live_isl["block_ids"] = filt_ids
+			live_isl["blocks"] = filt_blocks
+			live_islands.append(live_isl)
+
+	if _world_root != null and is_instance_valid(_world_root) and not committed_ids.is_empty():
+		BlockMeshMerger.hide_blocks(_world_root, committed_ids)
+		_remove_merged_collision_shapes(removed_set)
+		_hide_unmerged_block_nodes(committed_blocks_objs)
+		if _stress_overlay_enabled:
+			apply_stress_overlay(true)
+
+	if _registry != null and is_instance_valid(_registry):
+		for bid: String in committed_ids:
+			_registry.unregister(bid)
+
+	var ratio := get_destruction_ratio()
+	return {
+		"wave_index": int(wave.get("wave_index", 0)),
+		"committed_ids": committed_ids,
+		"committed_blocks": committed_dicts,
+		"detached_islands": live_islands,
+		"snapped_joints": wave.get("snapped_joints", []),
+		"chain_triggers": chain_triggers,
+		"total_destroyed": _destroyed.size(),
+		"total_destructible": _destructible_total,
+		"destroyed_ratio": ratio,
+		"destruction_ratio": ratio,
+	}
+
+
+## Live structural stress map (`block_id -> float [0.0..2.0]`) from the FEA solver.
+func get_stress_map() -> Dictionary:
+	if _structural_solver == null:
+		return {}
+	return _structural_solver.get_stress_map()
+
+
+## Direct access to the underlying BlockStructuralSolver (null if FEA disabled).
+func get_structural_solver() -> BlockStructuralSolver:
+	return _structural_solver
+
+
+## Toggle or refresh live Stress Vision heatmap overlay (green -> yellow -> orange -> red)
+## across all tracked merged meshes via BlockMeshMerger.tint_blocks / clear_tint_overlay.
+func apply_stress_overlay(enabled: bool) -> void:
+	_stress_overlay_enabled = enabled
+	if _world_root == null or not is_instance_valid(_world_root):
+		return
+	if not enabled:
+		BlockMeshMerger.clear_tint_overlay(_world_root)
+		return
+	var stress_map := get_stress_map()
+	var color_map: Dictionary = {}
+	for bid_var in stress_map:
+		var bid := str(bid_var)
+		if _destroyed.has(bid):
+			continue
+		color_map[bid] = _stress_to_heatmap_color(float(stress_map[bid_var]))
+	if not color_map.is_empty():
+		BlockMeshMerger.tint_blocks(_world_root, color_map)
+
+
+static func _stress_to_heatmap_color(stress: float) -> Color:
+	var s := clampf(stress, 0.0, 1.2)
+	var c_green := Color(0.16, 0.88, 0.30)
+	var c_yellow := Color(0.98, 0.90, 0.14)
+	var c_orange := Color(1.00, 0.46, 0.08)
+	var c_red := Color(1.00, 0.10, 0.10)
+	if s <= 0.40:
+		return c_green.lerp(c_yellow, s / 0.40)
+	elif s <= 0.78:
+		return c_yellow.lerp(c_orange, (s - 0.40) / 0.38)
+	return c_orange.lerp(c_red, clampf((s - 0.78) / 0.32, 0.0, 1.0))
+
+
 ## Restore all blocks to full HP, restore all merged mesh vertices/colors,
 ## restore all merged collision shapes, unhide any unmerged nodes, and
 ## re-register any unregistered blocks in BlockRegistry.
 func reset_all() -> void:
-	# 1. Restore HP and clear destroyed set
+	# 1. Restore HP, clear destroyed set & stress overlay flag, reset FEA solver
 	for bid: String in _entries:
 		var entry: Dictionary = _entries[bid]
 		_hp[bid] = float(entry["max_hp"])
 	var prev_destroyed: Array = _destroyed.keys()
 	_destroyed.clear()
+	_stress_overlay_enabled = false
+	if _structural_solver != null:
+		_structural_solver.reset_all()
 
 	# 2. Restore merged meshes (vertices, indices, colors, custom0)
 	if _world_root != null and is_instance_valid(_world_root):
@@ -299,6 +435,9 @@ func _execute_blast(
 		"damaged_ids": [] as Array[String],
 		"scorch_map": {},
 		"chain_blocks": [] as Array[Block],
+		"immediate_islands": [] as Array[Dictionary],
+		"fracture_waves": [] as Array[Dictionary],
+		"stress_map": get_stress_map(),
 	}
 	if radius <= 0.001 or _entries.is_empty():
 		return empty
@@ -344,10 +483,50 @@ func _execute_blast(
 			var rim_amt: float = clampf(1.0 - (dist - radius) / rim_span, 0.15, 0.70)
 			scorch_map[bid] = maxf(float(scorch_map.get(bid, 0.0)), rim_amt)
 
-	# 2. Local bounded BFS structural collapse
+	# 2. Structural collapse (Loose-FEA solver or legacy pure-connectivity BFS)
 	var collapsed_blocks: Array[Block] = []
 	var collapsed_set: Dictionary = {}
-	if not direct_ids.is_empty() and collapse_cap > 0:
+	var immediate_islands: Array[Dictionary] = []
+	var fracture_waves: Array[Dictionary] = []
+	var stress_map: Dictionary = {}
+
+	if _use_structural_fea and _structural_solver != null:
+		if not direct_ids.is_empty():
+			var fea := _structural_solver.solve_after_removal(direct_ids, {
+				"max_waves": _max_fracture_waves,
+				"local_radius": maxf(_support_radius, BlockStructuralSolver.DEFAULT_LOCAL_RADIUS),
+			})
+			immediate_islands = fea["immediate_islands"]
+			fracture_waves = fea["fracture_waves"]
+			stress_map = fea["stress_map"]
+
+			# Always commit Wave 0 immediate disconnected islands right away
+			for isl: Dictionary in immediate_islands:
+				for cid: String in isl.get("block_ids", []):
+					if _destroyed.has(cid) or not _entries.has(cid):
+						continue
+					_destroyed[cid] = true
+					_hp[cid] = 0.0
+					collapsed_set[cid] = true
+					if _entries[cid]["block"] != null:
+						collapsed_blocks.append(_entries[cid]["block"] as Block)
+
+			# When defer_fracture_waves == false (default), commit fracture waves
+			# immediately too for backwards compatibility with non-queued callers.
+			if not _defer_fracture_waves:
+				for w: Dictionary in fracture_waves:
+					for isl: Dictionary in w.get("detached_islands", []):
+						for cid: String in isl.get("block_ids", []):
+							if _destroyed.has(cid) or not _entries.has(cid):
+								continue
+							_destroyed[cid] = true
+							_hp[cid] = 0.0
+							collapsed_set[cid] = true
+							if _entries[cid]["block"] != null:
+								collapsed_blocks.append(_entries[cid]["block"] as Block)
+		else:
+			stress_map = _structural_solver.get_stress_map()
+	elif not direct_ids.is_empty() and collapse_cap > 0:
 		collapsed_blocks = _find_unsupported_blocks(direct_ids, origin, collapse_cap)
 		for cb: Block in collapsed_blocks:
 			_destroyed[cb.block_id] = true
@@ -378,6 +557,8 @@ func _execute_blast(
 			_hide_unmerged_block_nodes(all_removed_blocks)
 		if not scorch_map.is_empty():
 			BlockMeshMerger.scorch_blocks(_world_root, scorch_map)
+		if _stress_overlay_enabled:
+			apply_stress_overlay(true)
 
 	if _registry != null and is_instance_valid(_registry):
 		for bid: String in all_removed_ids:
@@ -390,6 +571,9 @@ func _execute_blast(
 		"damaged_ids": damaged_ids,
 		"scorch_map": scorch_map,
 		"chain_blocks": chain_blocks,
+		"immediate_islands": immediate_islands,
+		"fracture_waves": fracture_waves,
+		"stress_map": stress_map,
 	}
 
 
@@ -510,6 +694,12 @@ func _clear_state() -> void:
 	_max_collapse_depth = DEFAULT_MAX_COLLAPSE_DEPTH
 	_default_hp = DEFAULT_HP
 	_anchor_checker = Callable()
+	_use_structural_fea = true
+	_defer_fracture_waves = false
+	_max_fracture_waves = BlockStructuralSolver.DEFAULT_MAX_WAVES
+	_fea_config.clear()
+	_structural_solver = null
+	_stress_overlay_enabled = false
 	_entries.clear()
 	_hp.clear()
 	_destroyed.clear()
@@ -520,6 +710,7 @@ func _clear_state() -> void:
 
 
 func _apply_config(cfg: Dictionary) -> void:
+	_fea_config = cfg.duplicate()
 	if cfg.has("ground_y"):
 		_ground_y = float(cfg["ground_y"])
 	if cfg.has("registry") and cfg["registry"] is BlockRegistry:
@@ -534,6 +725,12 @@ func _apply_config(cfg: Dictionary) -> void:
 		_default_hp = maxf(float(cfg["default_hp"]), 1.0)
 	if cfg.has("anchor_checker") and cfg["anchor_checker"] is Callable:
 		_anchor_checker = cfg["anchor_checker"] as Callable
+	if cfg.has("use_structural_fea"):
+		_use_structural_fea = bool(cfg["use_structural_fea"])
+	if cfg.has("defer_fracture_waves"):
+		_defer_fracture_waves = bool(cfg["defer_fracture_waves"])
+	if cfg.has("max_fracture_waves"):
+		_max_fracture_waves = maxi(int(cfg["max_fracture_waves"]), 1)
 
 
 func _index_block(block: Block) -> void:
