@@ -1090,6 +1090,8 @@ static func _fill_buffer(surf_buf: Dictionary, arrays: Array) -> void:
 ## A lazy buffer's CPU copy, read back from the mesh the first time an edit needs it (the mesh
 ## then still holds the original). False when the mesh has nothing to read.
 static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> bool:
+	_copy_seq += 1
+	buf["touch"] = _copy_seq
 	if not buf.get("lazy", false):
 		return true
 	var am := mi.mesh as ArrayMesh
@@ -1099,6 +1101,10 @@ static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> b
 	if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
 		return false
 	_fill_buffer(buf, arrays)
+	buf["owner"] = weakref(mi)
+	if not buf.get("listed", false):  # still listed when restore_all released it and release_copies has not pruned yet
+		buf["listed"] = true
+		_lazy_copies.append(buf)
 	# Normals and tangents are only for a rebuild (_commit_surface_buffer), and no edit changes them, so the mesh
 	# keeps the only copy: 28 of a surface's ~95 bytes a vertex.
 	arrays[Mesh.ARRAY_NORMAL] = null
@@ -1112,10 +1118,67 @@ static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> b
 ## Drop a lazy buffer's CPU copy once its mesh holds the original again.
 static func _release_buffer(buf: Dictionary) -> void:
 	for k in ["vertices", "orig_vertices", "indices", "orig_indices", "colors", "orig_colors",
-			"custom0", "orig_custom0", "arrays", "fmt_flags", "pending_hide", "layout", "normals_on_mesh"]:
+			"custom0", "orig_custom0", "arrays", "fmt_flags", "pending_hide", "layout", "normals_on_mesh", "owner"]:
 		buf.erase(k)
 	buf.erase("lazy_origin")
 	buf["lazy"] = true
+
+
+## Every lazy surface holding a CPU copy (`_ensure_buffer` adds it; release_copies prunes), in the order they filled.
+static var _lazy_copies: Array = []
+## Stamps each edit's buffers (`touch`): release_copies keeps the most recently edited.
+static var _copy_seq: int = 0
+
+
+## Keep at most `keep` lazy surfaces' CPU copies, the most recently edited, across every tracked world in the process,
+## and drop the rest. Returns how many were dropped.
+##
+## A copy with no edit on it goes as restore_all would drop it. One whose surface has edits (hidden, scorched or tinted
+## blocks) takes the surface's originals with it (`originals_lost`): the mesh keeps the edits, a later edit reads them
+## back from it, but restore_all can no longer undo them and leaves such a surface alone. So a caller that drops edited
+## copies reloads those meshes itself before restore_all (`originals_lost(root)` says whether it must). For a world whose
+## meshes can be loaded again (a baked one) and whose edits must not cost more memory the longer it is played: a game's
+## 1,620-chunk arena filled ~8 MB of copies a blast and ran an iPhone out of memory in under two minutes (2026-12-15).
+static func release_copies(keep: int) -> int:
+	var live: Array = []
+	for buf: Dictionary in _lazy_copies:
+		var owner_ref: WeakRef = buf.get("owner") as WeakRef
+		if not buf.get("lazy_origin", false):
+			buf.erase("listed")  # released elsewhere (restore_all)
+			continue
+		if owner_ref == null or owner_ref.get_ref() == null:
+			_release_buffer(buf)  # its mesh is gone: free the copy
+			buf.erase("listed")
+			continue
+		live.append(buf)
+	_lazy_copies = live
+	if live.size() <= keep:
+		return 0
+	live.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a.get("touch", 0)) < int(b.get("touch", 0)))
+	var drop: int = live.size() - maxi(keep, 0)
+	for i in drop:
+		var buf: Dictionary = live[i]
+		if not (buf["hidden_blocks"] as Dictionary).is_empty() or not (buf["scorch_levels"] as Dictionary).is_empty() \
+				or not (buf.get("tint_overlay", {}) as Dictionary).is_empty():
+			buf["originals_lost"] = true
+		_release_buffer(buf)
+		buf.erase("listed")
+	_lazy_copies = live.slice(drop)
+	return drop
+
+
+## Whether any tracked surface under `root` lost its originals to release_copies: restore_all cannot undo its edits.
+static func originals_lost(root: Node) -> bool:
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is MeshInstance3D and n.has_meta(META_DESTRUCT_BUFFERS):
+			for buf: Dictionary in n.get_meta(META_DESTRUCT_BUFFERS):
+				if buf.get("originals_lost", false):
+					return true
+		for child in n.get_children():
+			stack.append(child)
+	return false
 
 
 static func _index_tracked_spans(asm_root: Node3D, merged_inst: MeshInstance3D, surf_buf: Dictionary,
@@ -2293,6 +2356,9 @@ static func restore_all(root: Node) -> int:
 				var scorch_map: Dictionary = buf["scorch_levels"]
 				var overlay_map: Dictionary = buf.get("tint_overlay", {})
 				if hidden_map.is_empty() and scorch_map.is_empty() and overlay_map.is_empty():
+					continue
+				if buf.get("originals_lost", false):
+					push_warning("BlockMeshMerger.restore_all: %s lost its originals to release_copies; reload it first" % mi.name)
 					continue
 				for bid in hidden_map:
 					restored_ids[bid] = true

@@ -30,6 +30,7 @@ func _ready() -> void:
 	await _test_mesh_merger_batch_edit()
 	_test_mesh_merger_two_span_block()
 	_test_mesh_merger_lazy_buffers()
+	_test_mesh_merger_release_copies()
 	await _test_mesh_merger_in_place_edits()
 	await _test_mesh_merger_attached()
 	await _test_destruction_blast_hp_and_immunity()
@@ -532,6 +533,84 @@ func _test_mesh_merger_lazy_buffers() -> void:
 			_assert(BlockMeshMerger.hide_blocks(asm, ["a"]) == 1, "A released surface reads itself back for the next edit")
 		asm.free()
 	_assert(results[0] == results[1], "A lazy surface edits exactly as an eager one does")
+
+
+## Three quads in a row as one tracked surface under `asm`, spans `ids`.
+func _quad_row_mesh(asm: Node3D, ids: Array[String], lazy: bool) -> MeshInstance3D:
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var idxs := PackedInt32Array()
+	for q in range(3):
+		var x0: float = float(q) * 2.0
+		var base: int = verts.size()
+		verts.append_array([Vector3(x0, 0, 0), Vector3(x0 + 1.0, 0, 0), Vector3(x0 + 1.0, 1, 0), Vector3(x0, 1, 0)])
+		for _n in range(4):
+			normals.append(Vector3(0, 0, 1))
+		idxs.append_array([base, base + 1, base + 2, base, base + 2, base + 3])
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_INDEX] = idxs
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mi := MeshInstance3D.new()
+	mi.mesh = am
+	asm.add_child(mi)
+	var centers: Array[Vector3] = [Vector3(0.5, 0.5, 0), Vector3(2.5, 0.5, 0), Vector3(4.5, 0.5, 0)]
+	BlockMeshMerger._register_tracked_mesh(asm, mi, ids, PackedInt32Array([4, 4, 4]), PackedInt32Array([6, 6, 6]),
+		centers, false, lazy)
+	return mi
+
+
+## release_copies keeps the most recently edited lazy copies and drops the rest. A dropped copy of an edited surface
+## takes its originals: the mesh keeps the edits, the next edit reads them back and carries on exactly as if nothing
+## had been dropped, and restore_all leaves that surface alone (originals_lost says so) while restoring the others.
+func _test_mesh_merger_release_copies() -> void:
+	_section("BlockMeshMerger — Capped Lazy Copies")
+	BlockMeshMerger.release_copies(1 << 30)  # prune what earlier tests left
+
+	var asm := Node3D.new()
+	asm.name = "CapAsm"
+	add_child(asm)
+	var m1: MeshInstance3D = _quad_row_mesh(asm, ["a", "b", "c"] as Array[String], true)
+	var m2: MeshInstance3D = _quad_row_mesh(asm, ["x", "y", "z"] as Array[String], true)
+	var b1: Dictionary = (m1.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var b2: Dictionary = (m2.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	BlockMeshMerger.hide_blocks(asm, ["a"])
+	BlockMeshMerger.hide_blocks(asm, ["x"])
+	var m1_before: Array = (m1.mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(BlockMeshMerger.release_copies(1) == 1, "release_copies(1) drops one of two copies")
+	_assert(b1.get("lazy", false) and not b1.has("vertices"), "The least recently edited copy is the one dropped")
+	_assert(not b2.get("lazy", false), "The most recently edited copy is kept")
+	_assert(b1.get("originals_lost", false) and BlockMeshMerger.originals_lost(asm), "An edited surface's dropped copy loses its originals")
+	var m1_after: Array = (m1.mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(m1_after[Mesh.ARRAY_VERTEX] == m1_before[Mesh.ARRAY_VERTEX] and m1_after[Mesh.ARRAY_INDEX] == m1_before[Mesh.ARRAY_INDEX],
+		"Dropping a copy leaves its mesh as it was")
+
+	# The next edit reads the edited mesh back and ends where an undropped surface does.
+	BlockMeshMerger.hide_blocks(asm, ["b"])
+	var ref_asm := Node3D.new()
+	add_child(ref_asm)
+	var ref: MeshInstance3D = _quad_row_mesh(ref_asm, ["a", "b", "c"] as Array[String], false)
+	BlockMeshMerger.hide_blocks(ref_asm, ["a"])
+	BlockMeshMerger.hide_blocks(ref_asm, ["b"])
+	var got: Array = (m1.mesh as ArrayMesh).surface_get_arrays(0)
+	var want: Array = (ref.mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(got[Mesh.ARRAY_VERTEX] == want[Mesh.ARRAY_VERTEX] and got[Mesh.ARRAY_INDEX] == want[Mesh.ARRAY_INDEX],
+		"An edit after a dropped copy ends where an undropped surface does")
+	_assert(BlockMeshMerger.hide_blocks(asm, ["a"]) == 0, "A block hidden before the drop is still known as hidden")
+
+	_assert(BlockMeshMerger.restore_all(asm) == 1, "restore_all restores only the surface that kept its originals")
+	var m2_back: Array = (m2.mesh as ArrayMesh).surface_get_arrays(0)
+	var m2_ref: Array = (_quad_row_mesh(ref_asm, ["p", "q", "r"] as Array[String], false).mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(m2_back[Mesh.ARRAY_VERTEX] == m2_ref[Mesh.ARRAY_VERTEX], "...and puts that one back")
+	_assert(BlockMeshMerger.originals_lost(asm), "The other still says it lost its originals")
+	BlockMeshMerger.release_copies(0)
+	_assert(BlockMeshMerger.release_copies(0) == 0, "release_copies(0) leaves no copy")
+	asm.free()
+	ref_asm.free()
+	BlockMeshMerger.release_copies(1 << 30)
 
 
 ## A block whose visuals are two meshes lands in one merged surface as TWO spans.
