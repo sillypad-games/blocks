@@ -29,6 +29,7 @@ func _ready() -> void:
 	await _test_mesh_merger_tracking_is_opt_in()
 	await _test_mesh_merger_batch_edit()
 	_test_mesh_merger_two_span_block()
+	_test_mesh_merger_lazy_buffers()
 	await _test_mesh_merger_in_place_edits()
 	await _test_mesh_merger_attached()
 	await _test_destruction_blast_hp_and_immunity()
@@ -475,6 +476,62 @@ func _test_mesh_merger_batch_edit() -> void:
 		"Hiding an already-hidden block rebuilds nothing")
 
 	asm.free()
+
+
+## A lazy tracked surface keeps no CPU copy until an edit first touches it, then edits exactly
+## as an eager one does, and drops its copy again when restore_all puts the original back.
+func _test_mesh_merger_lazy_buffers() -> void:
+	_section("BlockMeshMerger — Lazy Tracked Buffers")
+
+	var results: Array = []
+	for lazy in [false, true]:
+		var asm := Node3D.new()
+		asm.name = "LazyAsm" if lazy else "EagerAsm"
+		add_child(asm)
+		var verts := PackedVector3Array()
+		var normals := PackedVector3Array()
+		var idxs := PackedInt32Array()
+		for q in range(3):
+			var x0: float = float(q) * 2.0
+			var base: int = verts.size()
+			verts.append_array([Vector3(x0, 0, 0), Vector3(x0 + 1.0, 0, 0), Vector3(x0 + 1.0, 1, 0), Vector3(x0, 1, 0)])
+			for _n in range(4):
+				normals.append(Vector3(0, 0, 1))
+			idxs.append_array([base, base + 1, base + 2, base, base + 2, base + 3])
+		var arrays: Array = []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = verts
+		arrays[Mesh.ARRAY_NORMAL] = normals
+		arrays[Mesh.ARRAY_INDEX] = idxs
+		var am := ArrayMesh.new()
+		am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		var mi := MeshInstance3D.new()
+		mi.mesh = am
+		asm.add_child(mi)
+		var normals_in: PackedVector3Array = am.surface_get_arrays(0)[Mesh.ARRAY_NORMAL]
+		var span_ids: Array[String] = ["a", "b", "c"]
+		var span_centers: Array[Vector3] = [Vector3(0.5, 0.5, 0), Vector3(2.5, 0.5, 0), Vector3(4.5, 0.5, 0)]
+		BlockMeshMerger._register_tracked_mesh(asm, mi, span_ids,
+			PackedInt32Array([4, 4, 4]), PackedInt32Array([6, 6, 6]), span_centers, false, lazy)
+		var buf: Dictionary = (mi.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+		if lazy:
+			_assert(not buf.has("vertices") and not buf.has("arrays"), "A lazy surface holds no CPU copy until an edit")
+		_assert(BlockMeshMerger.hide_blocks(asm, ["b"]) == 1, "hide_blocks hides the block (lazy=%s)" % lazy)
+		_assert(BlockMeshMerger.scorch_blocks(asm, ["c"], 0.7) >= 1, "scorch_blocks paints the block (lazy=%s)" % lazy)
+		var edited := am.surface_get_arrays(0)
+		results.append([edited[Mesh.ARRAY_VERTEX], edited[Mesh.ARRAY_INDEX], edited[Mesh.ARRAY_COLOR]])
+		_assert(edited[Mesh.ARRAY_NORMAL] == normals_in, "An edit keeps the surface's normals (lazy=%s)" % lazy)
+		if lazy:
+			_assert((buf["arrays"] as Array)[Mesh.ARRAY_NORMAL] == null, "A lazy copy leaves the normals on the mesh")
+		_assert(BlockMeshMerger.restore_all(asm) == 2, "restore_all restores both blocks (lazy=%s)" % lazy)
+		var back := am.surface_get_arrays(0)
+		_assert(back[Mesh.ARRAY_VERTEX] == verts and back[Mesh.ARRAY_INDEX] == idxs,
+			"restore_all puts the original back (lazy=%s)" % lazy)
+		if lazy:
+			_assert(buf.get("lazy", false) and not buf.has("vertices"), "restore_all drops the lazy copy again")
+			_assert(BlockMeshMerger.hide_blocks(asm, ["a"]) == 1, "A released surface reads itself back for the next edit")
+		asm.free()
+	_assert(results[0] == results[1], "A lazy surface edits exactly as an eager one does")
 
 
 ## A block whose visuals are two meshes lands in one merged surface as TWO spans.
