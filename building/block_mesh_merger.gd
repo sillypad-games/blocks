@@ -1101,10 +1101,11 @@ static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> b
 	if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
 		return false
 	_fill_buffer(buf, arrays)
-	buf["owner"] = weakref(mi)
 	if not buf.get("listed", false):  # still listed when restore_all released it and release_copies has not pruned yet
 		buf["listed"] = true
-		_lazy_copies.append(buf)
+		_lazy_copies.append([weakref(mi), s_idx])
+		if _lazy_copies.size() >= _prune_at:
+			_prune_dead_copies()
 	# Normals and tangents are only for a rebuild (_commit_surface_buffer), and no edit changes them, so the mesh
 	# keeps the only copy: 28 of a surface's ~95 bytes a vertex.
 	arrays[Mesh.ARRAY_NORMAL] = null
@@ -1118,14 +1119,18 @@ static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> b
 ## Drop a lazy buffer's CPU copy once its mesh holds the original again.
 static func _release_buffer(buf: Dictionary) -> void:
 	for k in ["vertices", "orig_vertices", "indices", "orig_indices", "colors", "orig_colors",
-			"custom0", "orig_custom0", "arrays", "fmt_flags", "pending_hide", "layout", "normals_on_mesh", "owner"]:
+			"custom0", "orig_custom0", "arrays", "fmt_flags", "pending_hide", "layout", "normals_on_mesh"]:
 		buf.erase(k)
 	buf.erase("lazy_origin")
 	buf["lazy"] = true
 
 
-## Every lazy surface holding a CPU copy (`_ensure_buffer` adds it; release_copies prunes), in the order they filled.
+## Every lazy surface holding a CPU copy (`_ensure_buffer` adds it; release_copies prunes), in the order they filled:
+## [weakref(mesh instance), surface index]. Weak, so a world freed with copies still in it frees them: a strong
+## reference here kept every edited chunk's arrays of a match left mid-round until the process quit.
 static var _lazy_copies: Array = []
+## _ensure_buffer drops entries whose mesh is gone when the list reaches this size (then twice what is left).
+static var _prune_at: int = 1024
 ## Stamps each edit's buffers (`touch`): release_copies keeps the most recently edited.
 static var _copy_seq: int = 0
 
@@ -1140,31 +1145,53 @@ static var _copy_seq: int = 0
 ## meshes can be loaded again (a baked one) and whose edits must not cost more memory the longer it is played: a game's
 ## 1,620-chunk arena filled ~8 MB of copies a blast and ran an iPhone out of memory in under two minutes (2026-12-15).
 static func release_copies(keep: int) -> int:
-	var live: Array = []
-	for buf: Dictionary in _lazy_copies:
-		var owner_ref: WeakRef = buf.get("owner") as WeakRef
+	if _lazy_copies.size() <= maxi(keep, 0):
+		return 0  # nothing to drop: every frame of a capped world that did not edit anything new
+	var live: Array = []  # [touch, buf, entry]
+	for e: Array in _lazy_copies:
+		var buf: Dictionary = _listed_buffer(e)
+		if buf.is_empty():
+			continue
 		if not buf.get("lazy_origin", false):
 			buf.erase("listed")  # released elsewhere (restore_all)
 			continue
-		if owner_ref == null or owner_ref.get_ref() == null:
-			_release_buffer(buf)  # its mesh is gone: free the copy
-			buf.erase("listed")
-			continue
-		live.append(buf)
-	_lazy_copies = live
-	if live.size() <= keep:
-		return 0
-	live.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a.get("touch", 0)) < int(b.get("touch", 0)))
+		live.append([int(buf.get("touch", 0)), buf, e])
+	_lazy_copies = []
+	if live.size() > keep:
+		live.sort_custom(func(a: Array, b: Array) -> bool: return int(a[0]) < int(b[0]))
 	var drop: int = live.size() - maxi(keep, 0)
-	for i in drop:
-		var buf: Dictionary = live[i]
-		if not (buf["hidden_blocks"] as Dictionary).is_empty() or not (buf["scorch_levels"] as Dictionary).is_empty() \
-				or not (buf.get("tint_overlay", {}) as Dictionary).is_empty():
-			buf["originals_lost"] = true
-		_release_buffer(buf)
-		buf.erase("listed")
-	_lazy_copies = live.slice(drop)
-	return drop
+	var dropped := 0
+	for rec: Array in live:
+		var buf: Dictionary = rec[1]
+		# A tint overlay (clear_tint_overlay) needs its originals until it is cleared: such a copy stays.
+		if dropped < drop and (buf.get("tint_overlay", {}) as Dictionary).is_empty():
+			if not (buf["hidden_blocks"] as Dictionary).is_empty() or not (buf["scorch_levels"] as Dictionary).is_empty():
+				buf["originals_lost"] = true
+			_release_buffer(buf)
+			buf.erase("listed")
+			dropped += 1
+		else:
+			_lazy_copies.append(rec[2])
+	return dropped
+
+
+## The buffer a _lazy_copies entry names, or {} when its mesh is gone (and its copy with it).
+static func _listed_buffer(e: Array) -> Dictionary:
+	var obj: Object = (e[0] as WeakRef).get_ref()
+	if obj == null or not obj.has_meta(META_DESTRUCT_BUFFERS):
+		return {}
+	var bufs: Array = obj.get_meta(META_DESTRUCT_BUFFERS)
+	var s_idx: int = int(e[1])
+	return bufs[s_idx] if s_idx < bufs.size() else {}
+
+
+static func _prune_dead_copies() -> void:
+	var kept: Array = []
+	for e: Array in _lazy_copies:
+		if not _listed_buffer(e).is_empty():
+			kept.append(e)
+	_lazy_copies = kept
+	_prune_at = maxi(1024, kept.size() * 2)
 
 
 ## Whether any tracked surface under `root` lost its originals to release_copies: restore_all cannot undo its edits.
@@ -2288,6 +2315,10 @@ static func clear_tint_overlay(root: Node) -> int:
 				var buf: Dictionary = bufs[s_idx]
 				var overlay_map: Dictionary = buf.get("tint_overlay", {})
 				if overlay_map.is_empty():
+					continue
+				if not buf.has("colors"):  # no copy to paint back from (release_copies keeps a tinted one: not expected)
+					push_warning("BlockMeshMerger.clear_tint_overlay: %s has no copy to clear its tint from" % mi.name)
+					overlay_map.clear()
 					continue
 				var hidden_map: Dictionary = buf["hidden_blocks"]
 				var scorch_map: Dictionary = buf["scorch_levels"]

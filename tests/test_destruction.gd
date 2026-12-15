@@ -552,8 +552,16 @@ func _quad_row_mesh(asm: Node3D, ids: Array[String], lazy: bool) -> MeshInstance
 	arrays[Mesh.ARRAY_VERTEX] = verts
 	arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_INDEX] = idxs
+	var cols := PackedColorArray()
+	var c0 := PackedFloat32Array()
+	for vi in verts.size():
+		cols.append(Color(0.5, 0.4, 0.3))
+		c0.append(BlockMeshMerger.pack_tint(Color.WHITE))
+	arrays[Mesh.ARRAY_COLOR] = cols
+	arrays[Mesh.ARRAY_CUSTOM0] = c0
 	var am := ArrayMesh.new()
-	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {},
+		Mesh.ARRAY_CUSTOM_R_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
 	var mi := MeshInstance3D.new()
 	mi.mesh = am
 	asm.add_child(mi)
@@ -568,7 +576,7 @@ func _quad_row_mesh(asm: Node3D, ids: Array[String], lazy: bool) -> MeshInstance
 ## had been dropped, and restore_all leaves that surface alone (originals_lost says so) while restoring the others.
 func _test_mesh_merger_release_copies() -> void:
 	_section("BlockMeshMerger — Capped Lazy Copies")
-	BlockMeshMerger.release_copies(1 << 30)  # prune what earlier tests left
+	BlockMeshMerger._prune_dead_copies()  # what earlier tests' freed worlds left
 
 	var asm := Node3D.new()
 	asm.name = "CapAsm"
@@ -610,7 +618,30 @@ func _test_mesh_merger_release_copies() -> void:
 	_assert(BlockMeshMerger.release_copies(0) == 0, "release_copies(0) leaves no copy")
 	asm.free()
 	ref_asm.free()
-	BlockMeshMerger.release_copies(1 << 30)
+
+	# A tinted copy (Stress Vision) stays until its tint is cleared: clearing paints back from its originals.
+	var t_asm := Node3D.new()
+	add_child(t_asm)
+	var tm: MeshInstance3D = _quad_row_mesh(t_asm, ["t1", "t2"] as Array[String], true)
+	var tb: Dictionary = (tm.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var t_before: Array = (tm.mesh as ArrayMesh).surface_get_arrays(0)
+	BlockMeshMerger.tint_blocks(t_asm, {"t1": Color(1, 0, 0)})
+	_assert(BlockMeshMerger.release_copies(0) == 0 and tb.has("colors"), "release_copies keeps a tinted copy")
+	_assert(BlockMeshMerger.clear_tint_overlay(t_asm) == 1, "...so its tint clears after a release_copies(0)")
+	var t_after: Array = (tm.mesh as ArrayMesh).surface_get_arrays(0)
+	_assert(t_after[Mesh.ARRAY_COLOR] == t_before[Mesh.ARRAY_COLOR] and t_after[Mesh.ARRAY_CUSTOM0] == t_before[Mesh.ARRAY_CUSTOM0],
+		"...back to the colours it had")
+	BlockMeshMerger.release_copies(0)
+
+	# Freeing a world with copies in it frees them: the list holds a weak reference to each mesh, never its buffer.
+	BlockMeshMerger.hide_blocks(t_asm, ["t2"])
+	var holds_buffer := false
+	for e: Variant in BlockMeshMerger._lazy_copies:
+		holds_buffer = holds_buffer or not (e is Array and (e as Array)[0] is WeakRef)
+	_assert(not BlockMeshMerger._lazy_copies.is_empty() and not holds_buffer, "The copy list holds weak references, not buffers")
+	t_asm.free()
+	BlockMeshMerger._prune_dead_copies()
+	_assert(BlockMeshMerger._lazy_copies.is_empty(), "A freed world's copies leave the list with it")
 
 
 ## A block whose visuals are two meshes lands in one merged surface as TWO spans.
