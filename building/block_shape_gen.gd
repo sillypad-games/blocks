@@ -98,7 +98,7 @@ static func generate_all() -> void:
 		var inner: float = spec[0]
 		var outer: float = spec[1]
 		var mesh: ArrayMesh = make_arch_mesh(inner, outer)
-		var path := "%s/arch_%d_%d.tres" % [base_path, int(inner * 100), int(outer * 100)]
+		var path := "%s/arch_%d_%d.tres" % [base_path, roundi(inner * 100.0), roundi(outer * 100.0)]
 		var err := ResourceSaver.save(mesh, path)
 		if err == OK:
 			print("[BlockShapeGen] Saved: %s" % path)

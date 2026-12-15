@@ -1781,6 +1781,19 @@ func _test_shape_vocabulary() -> void:
 	var rock_r80_tres: ArrayMesh = load("res://assets/meshes/organic/rock_s1_r80.tres") as ArrayMesh
 	_assert(rock_r80_tres != null, "rock_s1_r80.tres loads as ArrayMesh")
 
+	# --- Organic mesh keys round a float32 size, never truncate it ---
+	# 2.8 and 3.6 are 2.79999995 and 3.5999999 in a Vector3: truncated, they named r279/r359.
+	_assert(BlockBuilder.rock_mesh_key(Vector3(2.8, 2.0, 21.0)) == "rock_s21_r280",
+		"rock_mesh_key rounds a 2.8 m radius to r280 (was r279)")
+	_assert(BlockBuilder.rock_mesh_key(Vector3(3.6, 2.0, 24.0)) == "rock_s24_r360",
+		"rock_mesh_key rounds a 3.6 m radius to r360 (was r359)")
+	_assert(BlockBuilder.rock_mesh_key(Vector3(0.5, 1.0, 0.0)) == "rock_s0_r50",
+		"rock_mesh_key: seed 0, radius 0.5 is rock_s0_r50")
+	_assert(BlockBuilder.arch_mesh_key(Vector3(0.4, 0.8, 0.0)) == "arch_40_80",
+		"arch_mesh_key: 0.4/0.8 is arch_40_80")
+	_assert(BlockBuilder.arch_mesh_key(Vector3(2.8, 3.6, 0.0)) == "arch_280_360",
+		"arch_mesh_key rounds like rock_mesh_key")
+
 	# --- SHAP-03: SHAPE_ARCH block loads arch_40_80.tres and has non-nil mesh ---
 	var arch_block := Block.new()
 	arch_block.block_name = "arch_test"
