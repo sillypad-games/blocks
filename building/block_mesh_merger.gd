@@ -987,6 +987,12 @@ static func _surface_has_uv(mesh: Mesh) -> bool:
 ## Record per-block vertex/index spans on `asm_root` (META_DESTRUCT_INDEX) and
 ## CPU surface buffers on `merged_inst` (META_DESTRUCT_BUFFERS) for O(local)
 ## runtime hiding, scorching, and instant full restore without rebuilding blocks.
+##
+## `lazy`: keep no CPU copy until an edit first touches the surface (`_ensure_buffer`, from
+## `_batch_work_for`, reads it back from the mesh then, before anything is written), and drop
+## it again once `restore_all` has put the original back. A world of many chunks that a blast
+## touches a few of at a time then holds copies of those few: a game's 1,620-chunk arena kept
+## ~710 MB of copies it mostly never edited, which ran a phone out of memory (2026-12-15).
 static func _register_tracked_mesh(
 	asm_root: Node3D,
 	merged_inst: MeshInstance3D,
@@ -994,31 +1000,60 @@ static func _register_tracked_mesh(
 	span_counts: PackedInt32Array,
 	span_idx_counts: PackedInt32Array,
 	span_centers: Array[Vector3],
-	attached: bool = false
+	attached: bool = false,
+	lazy: bool = false
 ) -> void:
 	var am := merged_inst.mesh as ArrayMesh
 	if am == null or am.get_surface_count() == 0:
 		return
-	var arrays: Array = am.surface_get_arrays(0)
-	if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
-		return
+	var arrays: Array = []
+	var n_verts: int = 0
+	var n_indices: int = 0
+	if lazy:
+		n_verts = am.surface_get_array_len(0)
+		n_indices = am.surface_get_array_index_len(0)
+	else:
+		arrays = am.surface_get_arrays(0)
+		if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
+			return
+		n_verts = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+			n_indices = (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size()
 
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var expected_v := 0
 	for vc: int in span_counts:
 		expected_v += vc
-	if expected_v != verts.size():
-		push_warning("[BlockMeshMerger] Tracked span mismatch: %d vs %d vertices" % [expected_v, verts.size()])
+	if n_verts <= 0 or expected_v != n_verts:
+		push_warning("[BlockMeshMerger] Tracked span mismatch: %d vs %d vertices" % [expected_v, n_verts])
 		return
-
-	var indices := PackedInt32Array()
-	if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
-		indices = arrays[Mesh.ARRAY_INDEX]
 
 	var expected_i := 0
 	for ic: int in span_idx_counts:
 		expected_i += ic
-	var use_exact_idx_spans: bool = (not indices.is_empty()) and (expected_i == indices.size())
+	var use_exact_idx_spans: bool = n_indices > 0 and expected_i == n_indices
+
+	var surf_buf := {
+		"material": am.surface_get_material(0),
+		"hidden_blocks": {},
+		"scorch_levels": {},
+		"tint_overlay": {},
+		"spans": {},
+	}
+	if lazy:
+		surf_buf["lazy"] = true
+	else:
+		_fill_buffer(surf_buf, arrays)
+	merged_inst.set_meta(META_DESTRUCT_BUFFERS, [surf_buf])
+	_index_tracked_spans(asm_root, merged_inst, surf_buf, span_ids, span_counts, span_idx_counts,
+		span_centers, attached, use_exact_idx_spans)
+
+
+## The CPU copy an edit works on, from the surface's arrays as read back from its mesh.
+static func _fill_buffer(surf_buf: Dictionary, arrays: Array) -> void:
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var indices := PackedInt32Array()
+	if arrays.size() > Mesh.ARRAY_INDEX and arrays[Mesh.ARRAY_INDEX] != null:
+		indices = arrays[Mesh.ARRAY_INDEX]
 
 	var colors := PackedColorArray()
 	if arrays.size() > Mesh.ARRAY_COLOR and arrays[Mesh.ARRAY_COLOR] != null:
@@ -1040,25 +1075,52 @@ static func _register_tracked_mesh(
 		custom0.fill(0.0)
 		fmt_flags = TINT_FORMAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 
-	var surf_buf := {
-		"vertices": verts.duplicate(),
-		"orig_vertices": verts.duplicate(),
-		"indices": indices.duplicate(),
-		"orig_indices": indices.duplicate(),
-		"colors": colors.duplicate(),
-		"orig_colors": colors.duplicate(),
-		"custom0": custom0.duplicate(),
-		"orig_custom0": custom0.duplicate(),
-		"arrays": arrays,
-		"fmt_flags": fmt_flags,
-		"material": am.surface_get_material(0),
-		"hidden_blocks": {},
-		"scorch_levels": {},
-		"tint_overlay": {},
-		"spans": {},
-	}
-	merged_inst.set_meta(META_DESTRUCT_BUFFERS, [surf_buf])
+	surf_buf["vertices"] = verts.duplicate()
+	surf_buf["orig_vertices"] = verts.duplicate()
+	surf_buf["indices"] = indices.duplicate()
+	surf_buf["orig_indices"] = indices.duplicate()
+	surf_buf["colors"] = colors.duplicate()
+	surf_buf["orig_colors"] = colors.duplicate()
+	surf_buf["custom0"] = custom0.duplicate()
+	surf_buf["orig_custom0"] = custom0.duplicate()
+	surf_buf["arrays"] = arrays
+	surf_buf["fmt_flags"] = fmt_flags
 
+
+## A lazy buffer's CPU copy, read back from the mesh the first time an edit needs it (the mesh
+## then still holds the original). False when the mesh has nothing to read.
+static func _ensure_buffer(mi: MeshInstance3D, s_idx: int, buf: Dictionary) -> bool:
+	if not buf.get("lazy", false):
+		return true
+	var am := mi.mesh as ArrayMesh
+	if am == null or s_idx >= am.get_surface_count():
+		return false
+	var arrays: Array = am.surface_get_arrays(s_idx)
+	if arrays.is_empty() or arrays[Mesh.ARRAY_VERTEX] == null:
+		return false
+	_fill_buffer(buf, arrays)
+	# Normals and tangents are only for a rebuild (_commit_surface_buffer), and no edit changes them, so the mesh
+	# keeps the only copy: 28 of a surface's ~95 bytes a vertex.
+	arrays[Mesh.ARRAY_NORMAL] = null
+	arrays[Mesh.ARRAY_TANGENT] = null
+	buf["normals_on_mesh"] = true
+	buf.erase("lazy")
+	buf["lazy_origin"] = true
+	return true
+
+
+## Drop a lazy buffer's CPU copy once its mesh holds the original again.
+static func _release_buffer(buf: Dictionary) -> void:
+	for k in ["vertices", "orig_vertices", "indices", "orig_indices", "colors", "orig_colors",
+			"custom0", "orig_custom0", "arrays", "fmt_flags", "pending_hide", "layout", "normals_on_mesh"]:
+		buf.erase(k)
+	buf.erase("lazy_origin")
+	buf["lazy"] = true
+
+
+static func _index_tracked_spans(asm_root: Node3D, merged_inst: MeshInstance3D, surf_buf: Dictionary,
+		span_ids: Array[String], span_counts: PackedInt32Array, span_idx_counts: PackedInt32Array,
+		span_centers: Array[Vector3], attached: bool, use_exact_idx_spans: bool) -> void:
 	var index: Dictionary = asm_root.get_meta(META_DESTRUCT_INDEX, {})
 	var spans_map: Dictionary = surf_buf["spans"]
 	var v_cursor := 0
@@ -1574,6 +1636,8 @@ static func _batch_work_for(rec: Dictionary, works: Dictionary) -> Variant:
 		return null
 	var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
 	if s_idx < 0 or s_idx >= bufs.size():
+		return null
+	if not _ensure_buffer(mi, s_idx, bufs[s_idx]):
 		return null
 	var entry: Array = [mi, s_idx, bufs[s_idx], [], [], []]
 	works[wkey] = entry
@@ -2245,6 +2309,8 @@ static func restore_all(root: Node) -> int:
 				scorch_map.clear()
 				overlay_map.clear()
 				_commit_surface_buffer(mi, s_idx, buf)
+				if buf.get("lazy_origin", false):
+					_release_buffer(buf)  # the mesh holds the original again
 		for child in n.get_children():
 			stack.append(child)
 
@@ -2259,6 +2325,11 @@ static func _commit_surface_buffer(mi: MeshInstance3D, surface_idx: int, buf: Di
 		return
 	_flush_pending_hides(buf)
 	var arrays: Array = buf["arrays"]
+	var borrowed: bool = buf.get("normals_on_mesh", false)
+	if borrowed and surface_idx < am.get_surface_count():
+		var live: Array = am.surface_get_arrays(surface_idx)  # its normals and tangents are still the originals
+		arrays[Mesh.ARRAY_NORMAL] = live[Mesh.ARRAY_NORMAL]
+		arrays[Mesh.ARRAY_TANGENT] = live[Mesh.ARRAY_TANGENT]
 	arrays[Mesh.ARRAY_VERTEX] = buf["vertices"]
 	var idxs: PackedInt32Array = buf["indices"]
 	if not idxs.is_empty():
@@ -2272,6 +2343,9 @@ static func _commit_surface_buffer(mi: MeshInstance3D, surface_idx: int, buf: Di
 
 	am.clear_surfaces()
 	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, int(buf.get("fmt_flags", 0)))
+	if borrowed:
+		arrays[Mesh.ARRAY_NORMAL] = null
+		arrays[Mesh.ARRAY_TANGENT] = null
 	buf.erase("layout")  # a new surface: read its format again before editing in place
 	var mat: Material = buf.get("material") as Material
 	if mat != null and am.get_surface_count() > surface_idx:
