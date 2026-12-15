@@ -11,6 +11,20 @@ class_name BlockBuilder
 ## style autoload; BlockShapeGen.generate_all() writes its meshes here too.
 static var organic_mesh_dir: String = ""
 
+## File stem of the pre-baked arch mesh for an arch's size (inner radius, outer
+## radius): `arch_<inner*100>_<outer*100>`. Rounded, never truncated: a size is a
+## float32, so 2.8 is 2.79999995 and int(2.8 * 100) is 279, a mesh that does not exist.
+static func arch_mesh_key(dims: Vector3) -> String:
+	return "arch_%d_%d" % [roundi(dims.x * 100.0), roundi(dims.y * 100.0)]
+
+
+## File stem of the pre-baked rock mesh for a rock's size (radius, height, seed):
+## `rock_s<seed>_r<radius*100>`, rounded like arch_mesh_key().
+static func rock_mesh_key(dims: Vector3) -> String:
+	var rock_seed: int = roundi(dims.z) if dims.z > 0.0 else 0
+	return "rock_s%d_r%d" % [rock_seed, roundi(dims.x * 100.0)]
+
+
 ## Build a Node3D subtree from a Block definition and attach to parent.
 ## Returns the root Node3D.
 static func build(block: Block, parent: Node3D) -> Node3D:
@@ -244,8 +258,7 @@ static func _build_primitive_visual(root: Node3D, block: Block) -> void:
 			mi.mesh = torus
 		BlockCategories.SHAPE_ARCH:
 			# Load pre-generated half-torus mesh (STATE.md: no runtime SurfaceTool)
-			var arch_key := "arch_%d_%d" % [int(dims.x * 100), int(dims.y * 100)]
-			var arch_path := "%s/%s.tres" % [organic_mesh_dir, arch_key]
+			var arch_path := "%s/%s.tres" % [organic_mesh_dir, arch_mesh_key(dims)]
 			var arch_mesh: Mesh = load(arch_path) as Mesh
 			if arch_mesh:
 				mi.mesh = arch_mesh
@@ -259,11 +272,7 @@ static func _build_primitive_visual(root: Node3D, block: Block) -> void:
 				mi.mesh = torus_fallback
 		BlockCategories.SHAPE_ROCK:
 			# Load pre-generated noise-displaced sphere (STATE.md: no runtime SurfaceTool)
-			# size convention: (radius, height, seed) — seed is int in z component
-			var rock_seed := int(dims.z) if dims.z > 0.0 else 0
-			var rock_radius := int(dims.x * 100)
-			var rock_key := "rock_s%d_r%d" % [rock_seed, rock_radius]
-			var rock_path := "%s/%s.tres" % [organic_mesh_dir, rock_key]
+			var rock_path := "%s/%s.tres" % [organic_mesh_dir, rock_mesh_key(dims)]
 			var rock_mesh: Mesh = load(rock_path) as Mesh
 			if rock_mesh:
 				mi.mesh = rock_mesh
