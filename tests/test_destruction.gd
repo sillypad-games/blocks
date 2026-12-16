@@ -38,6 +38,7 @@ func _ready() -> void:
 	await _test_destruction_explosive_chains_and_registry_overload()
 	await _test_destruction_world_cache()
 	await _test_destruction_deferred_scorch()
+	await _test_destruction_scorch_budget()
 	await _test_destruction_hp_by_thickness()
 	_test_dynamic_chunk_blast_kick()
 
@@ -1479,6 +1480,76 @@ func _test_destruction_deferred_scorch() -> void:
 	await get_tree().process_frame
 
 
+
+
+func _test_destruction_scorch_budget() -> void:
+	_section("BlockDestructionSystem — scorch_budget_usec (char marks spread over calls, a buffer at a time)")
+
+	var root := Node3D.new()
+	root.name = "ScorchBudgetRoot"
+	add_child(root)
+	var blocks: Array = []
+	blocks.append(_make_box("sb_floor", Vector3(20, 1, 20), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete"))
+	blocks.append(_make_box("sb_near", Vector3(1, 1, 1), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 40.0}))
+	blocks.append(_make_box("sb_concrete", Vector3(1, 1, 1), Vector3(2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0}))
+	blocks.append(_make_box("sb_wood", Vector3(1, 1, 1), Vector3(-2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0}))
+	blocks.append(_make_box("sb_brick", Vector3(1, 1, 1), Vector3(0, 0.5, 2.5),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0}))
+	# A material with one block is left unmerged (nothing to merge it with): give wood and brick a second each.
+	blocks.append(_make_box("sb_wood_2", Vector3(1, 1, 1), Vector3(-2.5, 0.5, 1.5),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0}))
+	blocks.append(_make_box("sb_brick_2", Vector3(1, 1, 1), Vector3(1.5, 0.5, 2.5),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0}))
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+	var marked: Array = [blocks[2], blocks[3], blocks[4]]
+	var marked_ids: Array = []
+	for b: Block in marked:
+		marked_ids.append(b.block_id)
+
+	var groups: Array = BlockMeshMerger.group_blocks_by_buffer(marked_ids,
+		BlockMeshMerger.collect_destruct_indices(root))
+	_assert(groups.size() == 3, "Three materials are three surface buffers (got %d groups)" % groups.size())
+	var any_read_back := false
+	for g: Array in groups:
+		any_read_back = any_read_back or bool(g[0])
+	_assert(not any_read_back, "A tracked merge keeps its copies: no buffer needs a GPU read back")
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0, "defer_scorch": true, "scorch_budget_usec": 1})
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	var waiting: int = sys.get_pending_scorch_count()
+	await get_tree().process_frame
+	var first: int = sys.apply_deferred_scorch()
+	_assert(first >= 1 and sys.get_pending_scorch_count() == waiting - first and sys.get_pending_scorch_count() > 0,
+		"A 1 us budget paints one buffer's blocks and leaves the rest waiting (%d of %d)" % [first, waiting])
+	var calls: int = 1
+	while sys.get_pending_scorch_count() > 0 and calls < 20:
+		sys.apply_deferred_scorch()
+		calls += 1
+	_assert(sys.get_pending_scorch_count() == 0 and calls >= 3,
+		"Later calls paint the rest, a buffer at a time (%d calls)" % calls)
+	for b: Block in marked:
+		_assert(_scorch_on_record(root, b.block_id) > 0.2,
+			"%s carries its char mark (%.2f)" % [b.block_name, _scorch_on_record(root, b.block_id)])
+
+	# An explicit budget of 0 paints all of it in one call.
+	sys.reset_all()
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	await get_tree().process_frame
+	var all_n: int = sys.get_pending_scorch_count()
+	_assert(all_n >= 3 and sys.apply_deferred_scorch(false, 0) == all_n and sys.get_pending_scorch_count() == 0,
+		"apply_deferred_scorch(false, 0) paints every waiting mark at once (%d)" % all_n)
+	sys.reset_all()
+	root.queue_free()
+	await get_tree().process_frame
 
 
 func _test_destruction_hp_by_thickness() -> void:

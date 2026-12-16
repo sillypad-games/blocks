@@ -76,6 +76,8 @@ var _last_blast_profile: Dictionary = {}
 var _defer_scorch: bool = false
 var _pending_scorch: Dictionary = {}
 var _pending_scorch_frame: int = -1
+## "scorch_budget_usec": how long one apply_deferred_scorch() may paint; 0 = everything waiting.
+var _scorch_budget_usec: int = 0
 ## continuation id (int) -> {id, task_id, component_ids, versions, clone, origin,
 ## started_usec, result}: cold blasts whose waves a worker is still solving.
 var _continuations: Dictionary = {}
@@ -135,6 +137,12 @@ var _hidden_unmerged: Array[Dictionary] = []
 ##            leaves its char marks for a later frame (apply_deferred_scorch(), which
 ##            poll_fracture_results() also calls). Painting them is most of what a blast
 ##            costs the mesh, and nobody sees a char mark arrive one frame late.
+##        "scorch_budget_usec": int (default 0: all at once): with defer_scorch, each
+##            apply_deferred_scorch() (poll_fracture_results() included) paints one surface
+##            buffer's blocks after another until this much time is spent, buffers that
+##            need no GPU read back first and at most one that does; the rest waits for the
+##            next call. A big blast's marks then arrive over a few frames instead of
+##            stalling one (30-80 ms on a phone, 2026-12-15).
 ##   2. setup(registry: BlockRegistry, world_root: Node3D, ground_y: float = 0.0,
 ##            anchor_checker: Callable = Callable())
 func setup(
@@ -556,11 +564,15 @@ func poll_fracture_results() -> Array[Dictionary]:
 ## Paint the char marks "defer_scorch" held back, and return how many blocks were
 ## painted. Does nothing in the frame of the blast that queued them unless `force`:
 ## the point is to keep them out of that frame. A block destroyed since is skipped.
-func apply_deferred_scorch(force: bool = false) -> int:
+## `budget_usec` caps the time spent ("scorch_budget_usec" when negative, 0 = no cap):
+## buffer by buffer, the cheap ones first and at most one GPU read back, the first
+## buffer always; whatever is left keeps waiting for the next call.
+func apply_deferred_scorch(force: bool = false, budget_usec: int = -1) -> int:
 	if _pending_scorch.is_empty():
 		return 0
 	if not force and Engine.get_process_frames() == _pending_scorch_frame:
 		return 0
+	var t0: int = Time.get_ticks_usec()
 	var todo: Dictionary = _pending_scorch
 	_pending_scorch = {}
 	for bid in todo.keys():
@@ -568,8 +580,37 @@ func apply_deferred_scorch(force: bool = false) -> int:
 			todo.erase(bid)
 	if todo.is_empty() or _world_root == null or not is_instance_valid(_world_root):
 		return 0
-	BlockMeshMerger.apply_batch_updates(_world_root, [], todo, {}, _world_mesh_indices())
-	return todo.size()
+	var indices: Array[Dictionary] = _world_mesh_indices()
+	var budget: int = _scorch_budget_usec if budget_usec < 0 else budget_usec
+	if budget <= 0:
+		BlockMeshMerger.apply_batch_updates(_world_root, [], todo, {}, indices)
+		return todo.size()
+	var groups: Array = BlockMeshMerger.group_blocks_by_buffer(todo.keys(), indices)
+	var cheap: Array = []
+	var dear: Array = []
+	for g: Array in groups:
+		(dear if bool(g[0]) else cheap).append(g)
+	var ordered: Array = cheap + dear
+	var painted: int = 0
+	var read_back: int = 0
+	var i: int = 0
+	while i < ordered.size():
+		var grp: Array = ordered[i]
+		if i > 0 and (Time.get_ticks_usec() - t0 >= budget or (bool(grp[0]) and read_back > 0)):
+			break
+		var part: Dictionary = {}
+		for bid in (grp[1] as Array):
+			part[bid] = todo[bid]
+		BlockMeshMerger.apply_batch_updates(_world_root, [], part, {}, indices)
+		painted += part.size()
+		if bool(grp[0]):
+			read_back += 1
+		i += 1
+	# What is left keeps waiting for the next call.
+	for j in range(i, ordered.size()):
+		for bid in ((ordered[j] as Array)[1] as Array):
+			_pending_scorch[bid] = maxf(float(_pending_scorch.get(bid, 0.0)), float(todo[bid]))
+	return painted
 
 
 ## How many blocks are waiting for their char mark ("defer_scorch").
@@ -1262,6 +1303,8 @@ func _apply_config(cfg: Dictionary) -> void:
 		_async_fracture = bool(cfg["async_fracture"])
 	if cfg.has("defer_scorch"):
 		_defer_scorch = bool(cfg["defer_scorch"])
+	if cfg.has("scorch_budget_usec"):
+		_scorch_budget_usec = maxi(int(cfg["scorch_budget_usec"]), 0)
 
 
 func _index_block(block: Block) -> void:

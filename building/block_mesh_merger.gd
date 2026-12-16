@@ -1354,6 +1354,50 @@ static func collect_destruct_indices(root: Node) -> Array[Dictionary]:
 	return _collect_destruct_indices(root)
 
 
+## Blocks filed by the surface buffer their first span lives in, for a paint spread over frames
+## (BlockDestructionSystem "scorch_budget_usec"): [needs_readback: bool, block ids (as given)] per buffer, in first-seen
+## order. A lazy buffer has no CPU copy yet and is read back from the GPU before its first edit (_ensure_buffer), which
+## on a phone's GL driver waits for every frame in flight: that is the expensive part, so the caller can do the cheap
+## groups first and at most one read back a frame. A block with no live span comes out in a group of its own (key "").
+static func group_blocks_by_buffer(block_ids: Array, indices: Array[Dictionary]) -> Array:
+	var groups: Dictionary = {}
+	var order: Array = []
+	for bid_var in block_ids:
+		var bid := str(bid_var)
+		var key: String = ""
+		var lazy := false
+		for index: Dictionary in indices:
+			var recs = index.get(bid)
+			if recs == null:
+				continue
+			for rec: Dictionary in (recs as Array):
+				if rec.has("attached") and int(rec["v_count"]) > attached_paint_max_verts:
+					continue
+				var mi_v: Variant = rec.get("mesh")
+				if typeof(mi_v) != TYPE_OBJECT or not is_instance_valid(mi_v):
+					continue
+				var s_idx: int = int(rec.get("surface", 0))
+				if key.is_empty():
+					key = "%d:%d" % [(mi_v as Object).get_instance_id(), s_idx]
+				var mi := mi_v as MeshInstance3D
+				if mi != null and mi.has_meta(META_DESTRUCT_BUFFERS):
+					var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+					if s_idx >= 0 and s_idx < bufs.size() and bool((bufs[s_idx] as Dictionary).get("lazy", false)):
+						lazy = true
+		var g: Variant = groups.get(key)
+		if g == null:
+			g = [false, []]
+			groups[key] = g
+			order.append(key)
+		if lazy:
+			(g as Array)[0] = true
+		((g as Array)[1] as Array).append(bid_var)
+	var out: Array = []
+	for k in order:
+		out.append(groups[k])
+	return out
+
+
 # What _apply_batch() returns, by slot.
 const _BATCH_DIRTY := 0     # surfaces rebuilt
 const _BATCH_HIDDEN := 1    # blocks newly hidden
