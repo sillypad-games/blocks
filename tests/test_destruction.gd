@@ -38,6 +38,7 @@ func _ready() -> void:
 	await _test_destruction_explosive_chains_and_registry_overload()
 	await _test_destruction_world_cache()
 	await _test_destruction_deferred_scorch()
+	await _test_destruction_scorch_budget()
 	await _test_destruction_hp_by_thickness()
 	_test_dynamic_chunk_blast_kick()
 
@@ -1479,6 +1480,249 @@ func _test_destruction_deferred_scorch() -> void:
 	await get_tree().process_frame
 
 
+
+
+func _test_destruction_scorch_budget() -> void:
+	_section("BlockDestructionSystem — scorch_budget_usec (char marks spread over calls, a buffer at a time)")
+
+	var root := Node3D.new()
+	root.name = "ScorchBudgetRoot"
+	add_child(root)
+	var blocks: Array = []
+	blocks.append(_make_box("sb_floor", Vector3(20, 1, 20), Vector3(0, -0.5, 0),
+		PackedStringArray(["indestructible"]), "concrete"))
+	blocks.append(_make_box("sb_near", Vector3(1, 1, 1), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 40.0}))
+	blocks.append(_make_box("sb_concrete", Vector3(1, 1, 1), Vector3(2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0}))
+	blocks.append(_make_box("sb_wood", Vector3(1, 1, 1), Vector3(-2.5, 0.5, 0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0}))
+	blocks.append(_make_box("sb_brick", Vector3(1, 1, 1), Vector3(0, 0.5, 2.5),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0}))
+	# A material with one block is left unmerged (nothing to merge it with): give wood and brick a second each.
+	blocks.append(_make_box("sb_wood_2", Vector3(1, 1, 1), Vector3(-2.5, 0.5, 1.5),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0}))
+	blocks.append(_make_box("sb_brick_2", Vector3(1, 1, 1), Vector3(1.5, 0.5, 2.5),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0}))
+	for b in blocks:
+		BlockBuilder.build(b, root)
+	await get_tree().process_frame
+	BlockMeshMerger.merge(root, blocks, true)
+	BlockCollisionMerger.merge(root, blocks)
+	var marked: Array = [blocks[2], blocks[3], blocks[4]]
+	var marked_ids: Array = []
+	for b: Block in marked:
+		marked_ids.append(b.block_id)
+
+	var groups: Array = BlockMeshMerger.group_blocks_by_buffer(marked_ids,
+		BlockMeshMerger.collect_destruct_indices(root))
+	_assert(groups.size() == 3, "Three materials are three surface buffers (got %d groups)" % groups.size())
+	var any_read_back := false
+	for g: Array in groups:
+		any_read_back = any_read_back or bool(g[0])
+	_assert(not any_read_back, "A tracked merge keeps its copies: no buffer needs a GPU read back")
+
+	var sys := BlockDestructionSystem.new()
+	sys.setup(root, blocks, {"ground_y": 0.0, "defer_scorch": true, "scorch_budget_usec": 1})
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	var waiting: int = sys.get_pending_scorch_count()
+	await get_tree().process_frame
+	var first: int = sys.apply_deferred_scorch()
+	_assert(first >= 1 and sys.get_pending_scorch_count() == waiting - first and sys.get_pending_scorch_count() > 0,
+		"A 1 us budget paints one buffer's blocks and leaves the rest waiting (%d of %d)" % [first, waiting])
+	var calls: int = 1
+	while sys.get_pending_scorch_count() > 0 and calls < 20:
+		sys.apply_deferred_scorch()
+		calls += 1
+	_assert(sys.get_pending_scorch_count() == 0 and calls >= 3,
+		"Later calls paint the rest, a buffer at a time (%d calls)" % calls)
+	for b: Block in marked:
+		_assert(_scorch_on_record(root, b.block_id) > 0.2,
+			"%s carries its char mark (%.2f)" % [b.block_name, _scorch_on_record(root, b.block_id)])
+
+	# An explicit budget of 0 paints all of it in one call.
+	sys.reset_all()
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	await get_tree().process_frame
+	var all_n: int = sys.get_pending_scorch_count()
+	_assert(all_n >= 3 and sys.apply_deferred_scorch(false, 0) == all_n and sys.get_pending_scorch_count() == 0,
+		"apply_deferred_scorch(false, 0) paints every waiting mark at once (%d)" % all_n)
+	sys.reset_all()
+
+	# Re-calling setup() without scorch_budget_usec resets the budget to 0 (no leak across setups).
+	sys.setup(root, blocks, {"ground_y": 0.0, "defer_scorch": true})
+	_assert(sys._scorch_budget_usec == 0, "Re-calling setup() without scorch_budget_usec resets budget to 0")
+	sys.apply_blast(Vector3(0, 0.5, 0), 4.0, 90.0)
+	await get_tree().process_frame
+	var reset_n: int = sys.get_pending_scorch_count()
+	_assert(reset_n >= 3 and sys.apply_deferred_scorch() == reset_n and sys.get_pending_scorch_count() == 0,
+		"After setup() without scorch_budget_usec, apply_deferred_scorch() paints all marks in one call (%d)" % reset_n)
+	sys.reset_all()
+	root.queue_free()
+	await get_tree().process_frame
+
+	# Lazy buffers: group_blocks_by_buffer flags needs_readback, cheap runs before dear, and
+	# at most one GPU read back happens per apply_deferred_scorch() call even with a huge budget.
+	var lazy_root := Node3D.new()
+	lazy_root.name = "ScorchBudgetLazyRoot"
+	add_child(lazy_root)
+	var b_lazy1 := _make_box("sbl_lazy1", Vector3(1, 1, 1), Vector3(1.0, 0.5, 0.0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0})
+	var b_lazy2 := _make_box("sbl_lazy2", Vector3(1, 1, 1), Vector3(-1.0, 0.5, 0.0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0})
+	var b_eager := _make_box("sbl_eager", Vector3(1, 1, 1), Vector3(0.0, 0.5, 1.0),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0})
+	# Put lazy blocks before eager in registration & blocks order so cheap-before-dear is exercised.
+	var m_lazy1: MeshInstance3D = _quad_row_mesh(lazy_root, [b_lazy1.block_id, "sbl_p1a", "sbl_p1b"] as Array[String], true)
+	var m_lazy2: MeshInstance3D = _quad_row_mesh(lazy_root, [b_lazy2.block_id, "sbl_p2a", "sbl_p2b"] as Array[String], true)
+	var m_eager: MeshInstance3D = _quad_row_mesh(lazy_root, [b_eager.block_id, "sbl_pea", "sbl_peb"] as Array[String], false)
+	var buf_l1: Dictionary = (m_lazy1.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var buf_l2: Dictionary = (m_lazy2.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var buf_e: Dictionary = (m_eager.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	_assert(bool(buf_l1.get("lazy", false)) and bool(buf_l2.get("lazy", false)) and not bool(buf_e.get("lazy", false)),
+		"Two surfaces start lazy and one starts eager")
+
+	var lazy_groups: Array = BlockMeshMerger.group_blocks_by_buffer(
+		[b_lazy1.block_id, b_lazy2.block_id, b_eager.block_id],
+		BlockMeshMerger.collect_destruct_indices(lazy_root))
+	_assert(lazy_groups.size() == 3
+		and bool((lazy_groups[0] as Array)[0]) and bool((lazy_groups[1] as Array)[0])
+		and not bool((lazy_groups[2] as Array)[0]),
+		"group_blocks_by_buffer flags lazy surfaces needs_readback=true and eager false")
+
+	var lazy_sys := BlockDestructionSystem.new()
+	lazy_sys.setup(lazy_root, [b_lazy1, b_lazy2, b_eager], {
+		"ground_y": 0.0,
+		"use_structural_fea": false,
+		"defer_scorch": true,
+		"scorch_budget_usec": 1000000,
+	})
+	lazy_sys.apply_blast(Vector3(0, 0.5, 0), 3.0, 50.0)
+	_assert(lazy_sys.get_pending_scorch_count() == 3, "All 3 blocks wait for deferred scorch")
+	await get_tree().process_frame
+	var lp1: int = lazy_sys.apply_deferred_scorch()
+	var still_lazy_count: int = int(bool(buf_l1.get("lazy", false))) + int(bool(buf_l2.get("lazy", false)))
+	_assert(lp1 == 2 and lazy_sys.get_pending_scorch_count() == 1,
+		"Generous budget paints the eager buffer + exactly one lazy buffer on call 1 (got %d, %d pending)" % [lp1, lazy_sys.get_pending_scorch_count()])
+	_assert(_scorch_on_record(lazy_root, b_eager.block_id) > 0.1,
+		"Cheap eager surface paints before dear lazy surfaces even when listed last")
+	_assert(still_lazy_count == 1,
+		"Exactly one lazy surface stays unread (lazy=true) after call 1 (got %d still lazy)" % still_lazy_count)
+	var first_lazy_painted: bool = not bool(buf_l1.get("lazy", false)) and _scorch_on_record(lazy_root, b_lazy1.block_id) > 0.1 \
+		and bool(buf_l2.get("lazy", false)) and _scorch_on_record(lazy_root, b_lazy2.block_id) == 0.0
+	var second_lazy_painted: bool = not bool(buf_l2.get("lazy", false)) and _scorch_on_record(lazy_root, b_lazy2.block_id) > 0.1 \
+		and bool(buf_l1.get("lazy", false)) and _scorch_on_record(lazy_root, b_lazy1.block_id) == 0.0
+	_assert(first_lazy_painted or second_lazy_painted,
+		"One lazy block is painted and read back while the other remains lazy and unpainted")
+	var lp2: int = lazy_sys.apply_deferred_scorch()
+	_assert(lp2 == 1 and lazy_sys.get_pending_scorch_count() == 0,
+		"Call 2 paints the second lazy surface (got %d, %d pending)" % [lp2, lazy_sys.get_pending_scorch_count()])
+	_assert(not bool(buf_l1.get("lazy", false)) and not bool(buf_l2.get("lazy", false))
+		and _scorch_on_record(lazy_root, b_lazy1.block_id) > 0.1 and _scorch_on_record(lazy_root, b_lazy2.block_id) > 0.1,
+		"After call 2 both lazy surfaces are read back and carry their char marks")
+	lazy_root.queue_free()
+	await get_tree().process_frame
+
+	# Multi-buffer blocks sharing an eager primary buffer with an eager-only block + distinct
+	# lazy secondary buffers: eager-only stays cheap, distinct secondary lazy buffers stay
+	# separate (1 read back per call), invalid/untracked spans are ignored, and unpaintable
+	# blocks are omitted without burning a turn or overwriting last_batch_profile.
+	var mb_root := Node3D.new()
+	mb_root.name = "ScorchBudgetMultiBufRoot"
+	add_child(mb_root)
+	var b_unmerged := _make_box("sbm_unmerged", Vector3(1, 1, 1), Vector3(0.0, 0.5, -2.0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0})
+	var b_e_only := _make_box("sbm_e_only", Vector3(1, 1, 1), Vector3(0.0, 0.5, 1.0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0})
+	var b_m1 := _make_box("sbm_m1", Vector3(1, 1, 1), Vector3(1.0, 0.5, 0.0),
+		PackedStringArray(["destructible"]), "wood", {"hp": 400.0})
+	var b_m2 := _make_box("sbm_m2", Vector3(1, 1, 1), Vector3(-1.0, 0.5, 0.0),
+		PackedStringArray(["destructible"]), "brick", {"hp": 400.0})
+	var m_shared_eager: MeshInstance3D = _quad_row_mesh(mb_root,
+		[b_e_only.block_id, b_m1.block_id, b_m2.block_id] as Array[String], false)
+	var m_sec_lazy1: MeshInstance3D = _quad_row_mesh(mb_root,
+		[b_m1.block_id, "sbm_p1a", "sbm_p1b"] as Array[String], true)
+	var m_sec_lazy2: MeshInstance3D = _quad_row_mesh(mb_root,
+		[b_m2.block_id, "sbm_p2a", "sbm_p2b"] as Array[String], true)
+	var sec_buf1: Dictionary = (m_sec_lazy1.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+	var sec_buf2: Dictionary = (m_sec_lazy2.get_meta(BlockMeshMerger.META_DESTRUCT_BUFFERS) as Array)[0]
+
+	# Prepend a decoy untracked span (no META_DESTRUCT_BUFFERS) and out-of-range surface span
+	# ahead of b_e_only's real span to ensure group_blocks_by_buffer validates spans like _batch_work_for.
+	var decoy_mi := MeshInstance3D.new()
+	mb_root.add_child(decoy_mi)
+	var mb_idx: Dictionary = mb_root.get_meta(BlockMeshMerger.META_DESTRUCT_INDEX)
+	(mb_idx[b_e_only.block_id] as Array).push_front({"mesh": m_shared_eager, "surface": 99, "v_start": 0, "v_count": 4})
+	(mb_idx[b_e_only.block_id] as Array).push_front({"mesh": decoy_mi, "surface": 0, "v_start": 0, "v_count": 4})
+
+	var mb_groups: Array = BlockMeshMerger.group_blocks_by_buffer(
+		[b_unmerged.block_id, b_m1.block_id, b_e_only.block_id, b_m2.block_id],
+		BlockMeshMerger.collect_destruct_indices(mb_root))
+	_assert(mb_groups.size() == 3,
+		"Multi-buffer grouping yields 3 real groups and omits unmerged block (got %d)" % mb_groups.size())
+	var cheap_ids: Array = []
+	var dear_groups: Array = []
+	for g: Array in mb_groups:
+		if bool(g[0]):
+			dear_groups.append(g[1])
+		else:
+			cheap_ids.append_array(g[1] as Array)
+	_assert(cheap_ids == [b_e_only.block_id],
+		"Eager-only block stays cheap and is not poisoned by multi-buffer peers (got %s)" % str(cheap_ids))
+	_assert(dear_groups.size() == 2,
+		"Multi-buffer blocks with distinct secondary lazy buffers land in separate dear groups (got %d)" % dear_groups.size())
+
+	var mb_sys := BlockDestructionSystem.new()
+	mb_sys.setup(mb_root, [b_unmerged, b_m1, b_m2, b_e_only], {
+		"ground_y": 0.0,
+		"use_structural_fea": false,
+		"defer_scorch": true,
+		"scorch_budget_usec": 1000000,
+	})
+	mb_sys.apply_blast(Vector3(0, 0.5, 0), 3.0, 50.0)
+	await get_tree().process_frame
+	var mb_p1: int = mb_sys.apply_deferred_scorch()
+	var sec_still_lazy: int = int(bool(sec_buf1.get("lazy", false))) + int(bool(sec_buf2.get("lazy", false)))
+	_assert(mb_p1 == 2 and mb_sys.get_pending_scorch_count() == 1,
+		"Call 1 paints eager-only + one secondary-lazy block and drops unmerged (got %d, %d pending)" % [mb_p1, mb_sys.get_pending_scorch_count()])
+	_assert(_scorch_on_record(mb_root, b_e_only.block_id) > 0.1,
+		"Eager-only block is painted on call 1")
+	_assert(sec_still_lazy == 1,
+		"Distinct secondary lazy buffers do not bundle: one remains lazy after call 1 (got %d)" % sec_still_lazy)
+	var mb_p2: int = mb_sys.apply_deferred_scorch()
+	_assert(mb_p2 == 1 and mb_sys.get_pending_scorch_count() == 0,
+		"Call 2 paints the second secondary-lazy block (got %d, %d pending)" % [mb_p2, mb_sys.get_pending_scorch_count()])
+	_assert(not bool(sec_buf1.get("lazy", false)) and not bool(sec_buf2.get("lazy", false))
+		and (sec_buf1["scorch_levels"] as Dictionary).has(b_m1.block_id)
+		and (sec_buf2["scorch_levels"] as Dictionary).has(b_m2.block_id),
+		"Both secondary lazy buffers are read back and scorched after call 2")
+
+	# Unpaintable-only queue and empty-indices world skip apply_batch_updates (profile untouched).
+	var sentinel_prof := {"sentinel": 42}
+	BlockMeshMerger.last_batch_profile = sentinel_prof
+	mb_sys.apply_blast(b_unmerged.position, 0.4, 50.0)
+	await get_tree().process_frame
+	_assert(mb_sys.get_pending_scorch_count() == 1 and mb_sys.apply_deferred_scorch() == 0
+		and mb_sys.get_pending_scorch_count() == 0 and is_same(BlockMeshMerger.last_batch_profile, sentinel_prof),
+		"Unpaintable-only deferred scorch clears queue without calling apply_batch_updates")
+
+	var empty_root := Node3D.new()
+	empty_root.name = "ScorchBudgetEmptyRoot"
+	add_child(empty_root)
+	var empty_b := _make_box("sbe_only", Vector3(1, 1, 1), Vector3(0, 0.5, 0),
+		PackedStringArray(["destructible"]), "concrete", {"hp": 400.0})
+	var empty_sys := BlockDestructionSystem.new()
+	empty_sys.setup(empty_root, [empty_b], {"ground_y": 0.0, "use_structural_fea": false, "defer_scorch": true})
+	empty_sys.apply_blast(Vector3(0, 0.5, 0), 2.0, 50.0)
+	await get_tree().process_frame
+	_assert(empty_sys.get_pending_scorch_count() == 1 and empty_sys.apply_deferred_scorch() == 0
+		and empty_sys.get_pending_scorch_count() == 0 and is_same(BlockMeshMerger.last_batch_profile, sentinel_prof),
+		"World with no merged indices clears deferred scorch without calling apply_batch_updates")
+
+	BlockMeshMerger.last_batch_profile = {}
+	mb_root.queue_free()
+	empty_root.queue_free()
+	await get_tree().process_frame
 
 
 func _test_destruction_hp_by_thickness() -> void:

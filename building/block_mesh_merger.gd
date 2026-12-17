@@ -1354,6 +1354,65 @@ static func collect_destruct_indices(root: Node) -> Array[Dictionary]:
 	return _collect_destruct_indices(root)
 
 
+## Blocks filed by surface buffer for a paint spread over frames (BlockDestructionSystem
+## "scorch_budget_usec"): [needs_readback: bool, block ids (as given)] per buffer, in first-seen
+## order. A lazy buffer has no CPU copy yet and is read back from the GPU before its first edit
+## (_ensure_buffer), which on a phone's GL driver waits for every frame in flight: that is the
+## expensive part, so the caller can do the cheap groups first and at most one read back a frame.
+##
+## A block with any lazy paintable span is filed under its first lazy buffer (needs_readback = true)
+## rather than its first eager buffer, so eager-only blocks in a shared buffer stay cheap and
+## multi-buffer blocks with distinct lazy secondary buffers stay in separate dear groups. Because
+## apply_batch_updates operates at block granularity, a single block whose own spans touch 2+
+## distinct lazy buffers will still read back each of those lazy buffers when painted. Blocks with
+## no live paintable span are omitted.
+static func group_blocks_by_buffer(block_ids: Array, indices: Array[Dictionary]) -> Array:
+	var groups: Dictionary = {}
+	var order: Array = []
+	for bid_var in block_ids:
+		var bid := str(bid_var)
+		if bid.is_empty():
+			continue
+		var first_key: String = ""
+		var lazy_key: String = ""
+		for index: Dictionary in indices:
+			var recs = index.get(bid)
+			if recs == null:
+				continue
+			for rec: Dictionary in (recs as Array):
+				if rec.has("attached") and int(rec["v_count"]) > attached_paint_max_verts:
+					continue
+				var mi_v: Variant = rec.get("mesh")
+				if typeof(mi_v) != TYPE_OBJECT or not is_instance_valid(mi_v):
+					continue
+				var mi := mi_v as MeshInstance3D
+				if mi == null or not mi.has_meta(META_DESTRUCT_BUFFERS):
+					continue
+				var bufs: Array = mi.get_meta(META_DESTRUCT_BUFFERS)
+				var s_idx: int = int(rec.get("surface", 0))
+				if s_idx < 0 or s_idx >= bufs.size():
+					continue
+				var k: String = "%d:%d" % [mi.get_instance_id(), s_idx]
+				if first_key.is_empty():
+					first_key = k
+				if lazy_key.is_empty() and bool((bufs[s_idx] as Dictionary).get("lazy", false)):
+					lazy_key = k
+		if first_key.is_empty():
+			continue
+		var lazy: bool = not lazy_key.is_empty()
+		var key: String = lazy_key if lazy else first_key
+		var g: Variant = groups.get(key)
+		if g == null:
+			g = [lazy, []]
+			groups[key] = g
+			order.append(key)
+		((g as Array)[1] as Array).append(bid_var)
+	var out: Array = []
+	for k in order:
+		out.append(groups[k])
+	return out
+
+
 # What _apply_batch() returns, by slot.
 const _BATCH_DIRTY := 0     # surfaces rebuilt
 const _BATCH_HIDDEN := 1    # blocks newly hidden
