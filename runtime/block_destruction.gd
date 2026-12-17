@@ -581,6 +581,8 @@ func apply_deferred_scorch(force: bool = false, budget_usec: int = -1) -> int:
 	if todo.is_empty() or _world_root == null or not is_instance_valid(_world_root):
 		return 0
 	var indices: Array[Dictionary] = _world_mesh_indices()
+	if indices.is_empty():
+		return 0
 	var budget: int = _scorch_budget_usec if budget_usec < 0 else budget_usec
 	if budget <= 0:
 		BlockMeshMerger.apply_batch_updates(_world_root, [], todo, {}, indices)
@@ -1242,6 +1244,7 @@ func _clear_state() -> void:
 	_defer_scorch = false
 	_pending_scorch = {}
 	_pending_scorch_frame = -1
+	_scorch_budget_usec = 0
 	_world_root = null
 	_registry = null
 	_ground_y = 0.0
